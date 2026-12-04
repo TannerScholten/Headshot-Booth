@@ -63,6 +63,7 @@ class ZenfolioWorker:
         self._gallery_id: Optional[int] = None
         self._gallery_title: Optional[str] = None
         self._gallery_url: Optional[str] = None
+        self._resolved_page_url: str = ""
 
     # --- Lifecycle & external controls ---
 
@@ -180,6 +181,20 @@ class ZenfolioWorker:
                 or self._gallery_url
                 or config.zenfolio_gallery_url
             )
+            resolved_page_url = (
+                (cached.page_url if cached and cached.page_url else "")
+                or self._resolved_page_url
+            )
+            configured_public_url = str(
+                getattr(config, "zenfolio_public_gallery_url", "")
+                or config.zenfolio_config.get("public_gallery_url", "")
+                or ""
+            ).strip()
+            public_gallery_url = ZenfolioClient.derive_public_gallery_url(
+                configured_url=config.zenfolio_gallery_url,
+                resolved_page_url=resolved_page_url,
+                configured_public_url=configured_public_url,
+            )
 
             return {
                 "enabled": enabled,
@@ -189,6 +204,7 @@ class ZenfolioWorker:
                 "gallery_id": gallery_id,
                 "gallery_title": gallery_title,
                 "gallery_url": gallery_url,
+                "public_gallery_url": public_gallery_url,
                 "upload_variant": config.zenfolio_upload_variant,
                 "current_job_id": self._current_job_id,
                 "counts": counts,
@@ -269,9 +285,14 @@ class ZenfolioWorker:
         job_id = int(job["id"])
         job_number = job.get("job_number", job_id)
         base_filename = str(job.get("filename") or f"job_{job_number:04d}.jpg")
-        variant = (config.zenfolio_upload_variant or "framed").strip().lower()
-        if variant not in ("framed", "original", "both"):
-            variant = "framed"
+        job_mode = str(job.get("job_mode") or "booth").strip().lower()
+        effective_variant = (
+            job.get("upload_variant_override")
+            or config.zenfolio_upload_variant
+            or "framed"
+        ).strip().lower()
+        if effective_variant not in ("framed", "original", "both"):
+            effective_variant = "framed"
 
         with self._lock:
             self._state = "uploading"
@@ -281,16 +302,17 @@ class ZenfolioWorker:
             framed_id: Optional[int] = job.get("zenfolio_photo_id")
             original_id: Optional[int] = job.get("zenfolio_original_photo_id")
 
-            if variant == "framed":
+            if effective_variant == "framed":
                 remote_name = ZenfolioClient.sanitize_remote_filename(
                     base_filename, suffix="_framed"
                 )
                 framed_id = self.client.upload_photo(job["framed_path"], filename=remote_name)
                 db.mark_zenfolio_uploaded(job_id, photo_id=framed_id)
 
-            elif variant == "original":
+            elif effective_variant == "original":
+                suffix = "" if job_mode == "roaming" else "_original"
                 remote_name = ZenfolioClient.sanitize_remote_filename(
-                    base_filename, suffix="_original"
+                    base_filename, suffix=suffix
                 )
                 original_id = self.client.upload_photo(
                     job["original_path"], filename=remote_name
@@ -299,7 +321,7 @@ class ZenfolioWorker:
                     job_id, photo_id=original_id, original_photo_id=original_id
                 )
 
-            else:  # variant == "both"
+            else:  # effective_variant == "both"
                 if not framed_id:
                     framed_name = ZenfolioClient.sanitize_remote_filename(
                         base_filename, suffix="_framed"
@@ -334,11 +356,14 @@ class ZenfolioWorker:
                     self._gallery_id = cached.gallery_id
                     self._gallery_title = cached.title
                     self._gallery_url = cached.page_url or config.zenfolio_gallery_url
+                    if cached.page_url:
+                        self._resolved_page_url = cached.page_url
 
             logger.info(
-                "Uploaded job #%s (%s) to Zenfolio (framed_id=%s, original_id=%s)",
+                "Uploaded job #%s (%s/%s) to Zenfolio (framed_id=%s, original_id=%s)",
                 job_number,
-                variant,
+                job_mode,
+                effective_variant,
                 framed_id,
                 original_id,
             )

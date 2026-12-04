@@ -7,7 +7,14 @@ from src.config import config
 
 CONSUMABLES_PAUSE_REASONS = frozenset({"tray_empty", "ribbon_empty", "tray_and_ribbon_empty"})
 AUTO_RESUMABLE_PAUSE_REASONS = frozenset(
-    {"tray_empty", "ribbon_empty", "tray_and_ribbon_empty", "printer_error", ""}
+    {
+        "tray_empty",
+        "ribbon_empty",
+        "tray_and_ribbon_empty",
+        "printer_error",
+        "crash_recovery",
+        "",
+    }
 )
 MAX_ZENFOLIO_ATTEMPTS = 3
 
@@ -96,11 +103,25 @@ def init_db() -> None:
                     zenfolio_error TEXT,
                     error_message TEXT,
                     label TEXT NOT NULL DEFAULT '',
+                    job_mode TEXT NOT NULL DEFAULT 'booth',
+                    upload_variant_override TEXT DEFAULT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(print_jobs)").fetchall()
+            }
+            if "job_mode" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE print_jobs ADD COLUMN job_mode TEXT NOT NULL DEFAULT 'booth'"
+                )
+            if "upload_variant_override" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE print_jobs ADD COLUMN upload_variant_override TEXT DEFAULT NULL"
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_print_jobs_print_status_id
@@ -225,11 +246,17 @@ def create_print_job(
     orientation: str = "landscape",
     label: str = "",
     auto_confirm_digital: bool = False,
+    job_mode: str = "booth",
+    upload_variant_override: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Inserts a newly ingested keeper (awaiting copies or auto-confirmed Digital Only)."""
+    """Inserts a newly ingested keeper (awaiting copies or auto-confirmed Digital/Roaming)."""
     now = utc_now_iso()
     clean_orientation = "portrait" if str(orientation).lower() == "portrait" else "landscape"
     clean_label = (label or "").strip()
+    clean_mode = (job_mode or "booth").strip().lower() or "booth"
+    clean_variant: Optional[str] = None
+    if upload_variant_override is not None and str(upload_variant_override).strip():
+        clean_variant = str(upload_variant_override).strip().lower()
     print_status = "completed" if auto_confirm_digital else "pending_copies"
     zenfolio_status = "pending" if auto_confirm_digital else "skipped"
     with get_connection() as conn:
@@ -239,8 +266,8 @@ def create_print_job(
                 INSERT INTO print_jobs (
                     job_number, filename, original_path, framed_path, orientation,
                     copies_requested, copies_printed, print_status, zenfolio_status,
-                    label, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
+                    label, job_mode, upload_variant_override, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(job_number),
@@ -251,6 +278,8 @@ def create_print_job(
                     print_status,
                     zenfolio_status,
                     clean_label,
+                    clean_mode,
+                    clean_variant,
                     now,
                     now,
                 ),
@@ -648,7 +677,7 @@ def cancel_job(job_id: int) -> Optional[Dict[str, Any]]:
 
 
 def recover_orphaned_print_jobs() -> int:
-    """Recovers jobs left in 'printing' after an unexpected crash/restart."""
+    """Recovers jobs left in 'printing' after a crash/restart and auto-pauses if interrupted."""
     now = utc_now_iso()
     with get_connection() as conn:
         with _immediate_tx(conn):
@@ -670,6 +699,16 @@ def recover_orphaned_print_jobs() -> int:
                 """,
                 (now,),
             )
+            if cur2.rowcount > 0:
+                _fetch_booth_state_tx(conn)
+                conn.execute(
+                    """
+                    UPDATE booth_state
+                    SET queue_paused = 1, pause_reason = 'crash_recovery', updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now,),
+                )
             return int(cur1.rowcount) + int(cur2.rowcount)
 
 
@@ -867,6 +906,7 @@ def pause_on_printer_error(
     job_status = "failed" if fatal else "paused"
     with get_connection() as conn:
         with _immediate_tx(conn):
+            _fetch_booth_state_tx(conn)
             conn.execute(
                 """
                 UPDATE print_jobs

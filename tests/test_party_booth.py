@@ -25,13 +25,14 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
@@ -61,6 +62,14 @@ from src.zenfolio_client import (  # noqa: E402
     ZenfolioClient,
     ZenfolioPermanentError,
     ZenfolioTransientError,
+)
+from src.qr_svg import (  # noqa: E402
+    _VERSION_TABLE_M,
+    _build_base_matrix,
+    _format_bits_m,
+    _mask_condition,
+    build_qr_matrix,
+    render_qr_svg,
 )
 from src.zenfolio_worker import ZenfolioWorker  # noqa: E402
 
@@ -177,8 +186,14 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         self.assertNotIn("playwright", reqs)
 
         ex = json.loads((PROJECT_ROOT / "config.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(ex["event_name"], "Plaid Holiday Party 12.04.2026")
         self.assertEqual(ex["zenfolio"]["gallery_url"], "https://www.zenfolio.com/telis/e/p143105713")
         self.assertEqual(ex["zenfolio"]["gallery_id"], 143105713)
+        self.assertIn("public_gallery_url", ex["zenfolio"])
+        self.assertEqual(ex["overlay_branding"]["title"], "Plaid Holiday Party")
+        self.assertEqual(ex["overlay_branding"]["subtitle"], "12.04.2026")
+        self.assertEqual(ex["overlay_branding"]["logo_path"], "assets/print_assets/Logo-1-BW.png")
+        self.assertEqual(ex["overlay_branding"]["logo_portrait_path"], "assets/print_assets/Logo-2-BW.png")
         self.assertEqual(ex["compositor"]["bleed_shrink_percent"], 2.5)
         self.assertEqual(ex["printer"]["tray_capacity"], 18)
         self.assertEqual(ex["printer"]["ribbon_capacity"], 54)
@@ -188,6 +203,7 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         run_bat = (PROJECT_ROOT / "run_booth.bat").read_text(encoding="utf-8")
         setup_bat = (PROJECT_ROOT / "setup_laptop.bat").read_text(encoding="utf-8")
         self.assertNotIn("--reload", run_bat)
+        self.assertIn(":server_loop", run_bat)
         self.assertIn(r"%LOCALAPPDATA%\PartyPrintBooth\.venv", run_bat)
         self.assertIn(r"%LOCALAPPDATA%\PartyPrintBooth\.venv", setup_bat)
         self.assertIn("/api/health", run_bat)
@@ -198,6 +214,7 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertNotIn("HeadshotMetadata", info_lua)
         self.assertIn("LR_jpeg_quality = 0.95", provider_lua)
+        self.assertIn("roaming_clean", provider_lua)
         self.assertIn("http://localhost:8000/api/ingest-keeper", provider_lua)
         self.assertIn("LrHttp.postMultipart( apiUrl, mimeChunks, nil, 10 )", provider_lua)
         self.assertIn("LrFileUtils.delete", provider_lua)
@@ -1141,9 +1158,400 @@ class TestFastAPIEndToEndAndCLIs(IsolatedBoothTestCase):
             self.assertTrue(
                 all(j["label"] == "Burst Group" for j in state_burst["pending_copies_jobs"])
             )
+
+            # Verify --roaming sends unframed 16:9 / 4:5 candids directly to Zenfolio queue
+            proc_roam = subprocess.run(
+                [
+                    sys.executable,
+                    str(PROJECT_ROOT / "mock_shoot.py"),
+                    "--url",
+                    base_url,
+                    "--roaming",
+                    "--count",
+                    "2",
+                    "--delay",
+                    "0.02",
+                ],
+                cwd=str(PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(proc_roam.returncode, 0, proc_roam.stdout + proc_roam.stderr)
+            self.assertIn("[roaming_clean]", proc_roam.stdout)
+            state_roam = req_lib.get(f"{base_url}/api/state", timeout=5).json()
+            roaming_jobs = [j for j in state_roam["jobs"] if j.get("job_mode") == "roaming"]
+            self.assertEqual(len(roaming_jobs), 2)
+            for rj in roaming_jobs:
+                self.assertEqual(rj["copies_requested"], 0)
+                self.assertEqual(rj["print_status"], "completed")
+                self.assertEqual(rj["zenfolio_status"], "pending")
+                self.assertEqual(rj["upload_variant_override"], "original")
         finally:
             server.should_exit = True
             thread.join(timeout=5.0)
+
+
+class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
+    """Verify Phase 3 Plaid assets, roaming_clean, QR SVG round-trip, DB migration & Win32 fault resilience."""
+
+    def test_plaid_print_assets_and_trim_and_tint_logo(self) -> None:
+        logo1 = PROJECT_ROOT / "assets" / "print_assets" / "Logo-1-BW.png"
+        logo2 = PROJECT_ROOT / "assets" / "print_assets" / "Logo-2-BW.png"
+        guidance = PROJECT_ROOT / "assets" / "print_assets" / "Text Guidance for Overlay.txt"
+        self.assertTrue(logo1.is_file(), "Missing relocated Logo-1-BW.png")
+        self.assertTrue(logo2.is_file(), "Missing relocated Logo-2-BW.png")
+        self.assertTrue(guidance.is_file(), "Missing relocated Text Guidance for Overlay.txt")
+
+        trimmed_horiz = build_overlays.trim_and_tint_logo(logo1, max_w=420, max_h=120, tint_color="#FFFFFF")
+        trimmed_vert = build_overlays.trim_and_tint_logo(logo2, max_w=220, max_h=150, tint_color="#FFFFFF")
+        self.assertIsNotNone(trimmed_horiz)
+        self.assertIsNotNone(trimmed_vert)
+        # Horizontal mark must be wide; stacked mark must be near-square
+        self.assertGreater(trimmed_horiz.width / trimmed_horiz.height, 2.2)
+        self.assertLess(abs((trimmed_vert.width / trimmed_vert.height) - 1.0), 0.15)
+        # Verify opaque pixels are tinted pure white (#FFFFFF)
+        alpha_bbox = trimmed_horiz.getchannel("A").getbbox()
+        self.assertIsNotNone(alpha_bbox)
+        found_white = False
+        for x in range(trimmed_horiz.width):
+            for y in range(trimmed_horiz.height):
+                r, g, b, a = trimmed_horiz.getpixel((x, y))
+                if a > 240:
+                    self.assertEqual((r, g, b), (255, 255, 255))
+                    found_white = True
+                    break
+            if found_white:
+                break
+        self.assertTrue(found_white)
+
+    def test_roaming_clean_uncropped_bypass_and_zenfolio_worker_clean_filename(self) -> None:
+        # 16:9 candid JPEG (2560x1440) must NOT be cropped to 3:2 or written to framed_dir!
+        roam_bytes = _make_jpeg_bytes(2560, 1440, color=(15, 55, 95))
+        res = compositor.process_keeper_bytes(
+            roam_bytes, "R5II_8842.JPG", job_number=1, skip_framing=True
+        )
+        self.assertEqual((res.width, res.height), (2560, 1440))
+        self.assertFalse(res.overlay_applied)
+        self.assertEqual(res.original_path, res.framed_path)
+        self.assertTrue(res.original_file.is_file())
+        self.assertEqual(res.original_file.read_bytes(), roam_bytes)
+        self.assertEqual(list(self.framed_dir.glob("*.jpg")), [])
+
+        # Pair a roaming job + a framed booth job in ZenfolioWorker
+        j_roam = db.create_print_job(
+            1,
+            res.filename,
+            res.original_path,
+            res.framed_path,
+            res.orientation,
+            auto_confirm_digital=True,
+            job_mode="roaming",
+            upload_variant_override="original",
+        )
+        booth_comp = compositor.process_keeper_bytes(
+            _make_jpeg_bytes(2400, 1600), "BOOTH_001.JPG", job_number=2
+        )
+        j_booth = db.create_print_job(
+            2, booth_comp.filename, booth_comp.original_path, booth_comp.framed_path, "landscape"
+        )
+        db.confirm_job(j_booth["id"], copies=0)
+
+        global_config.data["zenfolio"]["username"] = "telis"
+        global_config.data["zenfolio"]["password"] = "secret"
+        global_config.data["zenfolio"]["upload_variant"] = "framed"
+
+        uploaded_calls: list[tuple[str, str]] = []
+        mock_client = MagicMock(spec=ZenfolioClient)
+        mock_client.is_configured.return_value = True
+        mock_client.cached_target = None
+
+        def _record_upload(file_path, filename=None, upload_url=None):
+            uploaded_calls.append(( str(file_path), str(filename) ))
+            return 500000 + len(uploaded_calls)
+
+        mock_client.upload_photo.side_effect = _record_upload
+
+        worker = ZenfolioWorker(client=mock_client)
+        worker.IDLE_POLL_SECONDS = 0.05
+        worker.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if (
+                    db.get_job(j_roam["id"])["zenfolio_status"] == "uploaded"
+                    and db.get_job(j_booth["id"])["zenfolio_status"] == "uploaded"
+                ):
+                    break
+                time.sleep(0.04)
+
+            # Roaming job uploads untouched original WITHOUT _framed/_original suffix;
+            # Booth job uploads composited 4x6 framed image WITH _framed suffix!
+            self.assertEqual(
+                uploaded_calls,
+                [
+                    (res.original_path, "0001_R5II_8842.jpg"),
+                    (booth_comp.framed_path, "0002_BOOTH_001_framed.jpg"),
+                ],
+            )
+        finally:
+            worker.stop(timeout=2.0)
+
+    def test_derive_public_gallery_url_and_captive_portal_protection(self) -> None:
+        self.assertEqual(
+            ZenfolioClient.derive_public_gallery_url("https://www.zenfolio.com/telis/e/p143105713"),
+            "https://www.zenfolio.com/telis/p143105713",
+        )
+        self.assertEqual(
+            ZenfolioClient.derive_public_gallery_url(
+                "https://www.zenfolio.com/telis/e/p143105713",
+                configured_public_url="https://photos.example.com/plaid2026",
+            ),
+            "https://photos.example.com/plaid2026",
+        )
+
+        # Venue Wi-Fi captive portal returning 302 redirect or HTML 403 -> ZenfolioTransientError
+        session = MagicMock()
+        redir = MagicMock()
+        redir.status_code = 302
+        redir.headers = {"Location": "http://captive.venue.local/login"}
+        redir.text = ""
+        session.post.return_value = redir
+
+        client = ZenfolioClient(
+            username="telis",
+            password="pw",
+            gallery_id=143105713,
+            session=session,
+        )
+        with self.assertRaises(ZenfolioTransientError):
+            client.authenticate()
+
+    def test_legacy_db_alter_table_migration_and_crash_recovery_autopause(self) -> None:
+        # Build a pre-Phase-3 SQLite database lacking job_mode & upload_variant_override
+        legacy_db = self.tmp_path / "legacy_upgrade.db"
+        global_config.data["paths"]["database_file"] = str(legacy_db)
+        raw_conn = sqlite3.connect(str(legacy_db))
+        try:
+            raw_conn.execute(
+                """
+                CREATE TABLE print_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_number INTEGER NOT NULL UNIQUE,
+                    filename TEXT NOT NULL,
+                    original_path TEXT NOT NULL,
+                    framed_path TEXT NOT NULL,
+                    orientation TEXT NOT NULL DEFAULT 'landscape',
+                    copies_requested INTEGER NOT NULL DEFAULT 3,
+                    copies_printed INTEGER NOT NULL DEFAULT 1,
+                    print_status TEXT NOT NULL DEFAULT 'printing',
+                    zenfolio_status TEXT NOT NULL DEFAULT 'pending',
+                    zenfolio_photo_id INTEGER,
+                    zenfolio_original_photo_id INTEGER,
+                    zenfolio_attempts INTEGER NOT NULL DEFAULT 0,
+                    zenfolio_error TEXT,
+                    error_message TEXT,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            raw_conn.execute(
+                """
+                INSERT INTO print_jobs (
+                    job_number, filename, original_path, framed_path,
+                    copies_requested, copies_printed, print_status, zenfolio_status,
+                    created_at, updated_at
+                ) VALUES (1, '0001_old.jpg', 'o.jpg', 'f.jpg', 3, 1, 'printing', 'pending', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')
+                """
+            )
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        # Run init_db() twice to confirm idempotency
+        db.init_db()
+        db.init_db()
+
+        migrated = db.get_job(1)
+        self.assertEqual(migrated["job_mode"], "booth")
+        self.assertIsNone(migrated["upload_variant_override"])
+
+        # Crash recovery must requeue the interrupted job AND auto-pause with 'crash_recovery'
+        recovered_count = db.recover_orphaned_print_jobs()
+        self.assertEqual(recovered_count, 1)
+        st = db.get_booth_state()
+        self.assertTrue(st["queue_paused"])
+        self.assertEqual(st["pause_reason"], "crash_recovery")
+        self.assertEqual(db.get_job(1)["print_status"], "queued")
+
+        # Operator clicking Resume clears crash_recovery cleanly
+        st_resumed = db.set_queue_paused(False)
+        self.assertFalse(st_resumed["queue_paused"])
+        self.assertEqual(st_resumed["pause_reason"], "")
+
+    def test_print_worker_transient_winspool_fault_recovery_and_midpass_cancel(self) -> None:
+        raw = _make_jpeg_bytes(1800, 1200)
+        comp = compositor.process_keeper_bytes(raw, "win32_sim.jpg", job_number=1)
+        job = db.create_print_job(1, comp.filename, comp.original_path, comp.framed_path)
+        db.confirm_job(job["id"], copies=1)
+
+        worker = PrintWorker(cfg=global_config)
+        worker._explicit_cfg.data["printer"]["seconds_per_print"] = 0.65
+
+        # Mock Win32 spooler: 1st poll throws transient OSError (USB tether blip), 2nd+ succeeds!
+        poll_count = 0
+
+        def _flaky_query(hprinter, doc_name, spooler_job_id):
+            nonlocal poll_count
+            poll_count += 1
+            if poll_count == 1:
+                raise OSError("Transient USB-C bus reset")
+            return (None, 0, 0)
+
+        fake_win32 = MagicMock()
+        fake_win32.OpenPrinter.return_value = "FAKE_HANDLE"
+
+        with (
+            patch("src.print_worker.HAS_WIN32", True),
+            patch("src.print_worker.win32print", fake_win32, create=True),
+            patch.object(worker, "_submit_single_copy_gdi", return_value=42),
+            patch.object(worker, "_query_spooler_state", side_effect=_flaky_query),
+        ):
+            db.check_and_gate_consumables(job["id"])
+            with Image.open(comp.framed_file) as im:
+                img_rgb = im.convert("RGB")
+            worker._execute_win32_copy(job["id"], img_rgb, "DOC_1", 0, time.monotonic())
+
+        self.assertGreaterEqual(poll_count, 2)
+        self.assertEqual(db.get_job(job["id"])["print_status"], "completed")
+        self.assertEqual(db.get_job(job["id"])["copies_printed"], 1)
+
+        # Also test mid-pass dry-run cancel (> intake_grace charges 1 sheet & cancels rest)
+        comp2 = compositor.process_keeper_bytes(raw, "mid_cancel.jpg", job_number=2)
+        job2 = db.create_print_job(2, comp2.filename, comp2.original_path, comp2.framed_path)
+        db.confirm_job(job2["id"], copies=3)
+        global_config.data["printer"]["seconds_per_print"] = 0.50  # intake_grace = 0.20s
+        worker.start()
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if db.get_job(job2["id"])["print_status"] == "printing":
+                    break
+                time.sleep(0.02)
+            time.sleep(0.26)  # Cross intake_grace so Copy #1 is mid-pass
+            db.cancel_job(job2["id"])
+            worker.cancel_job(job2["id"])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if db.get_job(job2["id"])["print_status"] == "cancelled":
+                    break
+                time.sleep(0.03)
+            j2 = db.get_job(job2["id"])
+            self.assertEqual(j2["copies_printed"], 1)
+            self.assertEqual(j2["copies_requested"], 1)
+        finally:
+            worker.stop(timeout=2.0)
+
+    def test_qr_svg_iso18004_roundtrip_decode_and_api_endpoints(self) -> None:
+        target_url = "https://www.zenfolio.com/telis/p143105713"
+        matrix = build_qr_matrix(target_url)
+        size = len(matrix)
+        version = (size - 17) // 4
+        self.assertGreaterEqual(version, 3)
+
+        # Independently extract both 15-bit format strips and verify they match _format_bits_m(mask)
+        fmt_tl = 0
+        for i in range(15):
+            if i < 6:
+                bit = matrix[i][8]
+            elif i < 8:
+                bit = matrix[i + 1][8]
+            elif i == 8:
+                bit = matrix[8][7]
+            else:
+                bit = matrix[8][14 - i]
+            fmt_tl |= bit << i
+
+        fmt_tr_bl = 0
+        for i in range(15):
+            if i < 8:
+                bit = matrix[8][size - 1 - i]
+            else:
+                bit = matrix[size - 15 + i][8]
+            fmt_tr_bl |= bit << i
+
+        self.assertEqual(fmt_tl, fmt_tr_bl)
+        matched_masks = [m for m in range(8) if _format_bits_m(m) == fmt_tl]
+        self.assertEqual(len(matched_masks), 1)
+        mask_id = matched_masks[0]
+
+        # Unmask data modules in standard upward/downward 2-column zig-zag and decode Byte stream
+        _, is_func = _build_base_matrix(version)
+        raw_bits: list[int] = []
+        upward = True
+        col = size - 1
+        while col > 0:
+            if col == 6:
+                col -= 1
+            rows = range(size - 1, -1, -1) if upward else range(size)
+            for r in rows:
+                for dc in (0, -1):
+                    c = col + dc
+                    if not is_func[r][c]:
+                        val = matrix[r][c] ^ (1 if _mask_condition(mask_id, r, c) else 0)
+                        raw_bits.append(val)
+            upward = not upward
+            col -= 2
+
+        codewords = [
+            int("".join(str(b) for b in raw_bits[i : i + 8]), 2)
+            for i in range(0, (len(raw_bits) // 8) * 8, 8)
+        ]
+        # De-interleave data blocks for Version-M
+        total_cw, nb1, dc1, nb2, dc2, _, _ = _VERSION_TABLE_M[version]
+        blocks: list[list[int]] = [[] for _ in range(nb1 + nb2)]
+        idx = 0
+        for col_idx in range(max(dc1, dc2)):
+            for b_idx in range(nb1 + nb2):
+                blk_len = dc1 if b_idx < nb1 else dc2
+                if col_idx < blk_len:
+                    blocks[b_idx].append(codewords[idx])
+                    idx += 1
+        seq_data = [cw for blk in blocks for cw in blk]
+        self.assertEqual(len(seq_data), total_cw)
+
+        bit_str = "".join(f"{b:08b}" for b in seq_data)
+        mode_nibble = int(bit_str[:4], 2)
+        self.assertEqual(mode_nibble, 0b0100)  # Byte mode
+        count_bits = 8 if version <= 9 else 16
+        byte_len = int(bit_str[4 : 4 + count_bits], 2)
+        payload_bits = bit_str[4 + count_bits : 4 + count_bits + byte_len * 8]
+        decoded_bytes = bytes(
+            int(payload_bits[i : i + 8], 2) for i in range(0, len(payload_bits), 8)
+        )
+        self.assertEqual(decoded_bytes.decode("utf-8"), target_url)
+
+        # Verify FastAPI /api/gallery-qr.svg, power telemetry, and Phase 3 HUD overlays
+        with TestClient(app_module.app) as client:
+            qr_resp = client.get("/api/gallery-qr.svg")
+            self.assertEqual(qr_resp.status_code, 200)
+            self.assertIn("image/svg+xml", qr_resp.headers["content-type"])
+            self.assertIn("<svg", qr_resp.text)
+            self.assertIn(target_url, qr_resp.text)
+
+            st = client.get("/api/state").json()
+            self.assertIn("power", st)
+            self.assertIn("on_battery", st["power"])
+            self.assertEqual(st["zenfolio_summary"]["public_gallery_url"], target_url)
+
+            hud_html = client.get("/").text
+            self.assertIn("roaming-overlay", hud_html)
+            self.assertIn("qr-modal", hud_html)
+            self.assertIn("lightbox-modal", hud_html)
+            self.assertIn("battery-warning-pill", hud_html)
 
 
 if __name__ == "__main__":

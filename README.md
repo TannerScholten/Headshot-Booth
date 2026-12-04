@@ -1,48 +1,34 @@
-# Party Print Booth
+# Party Print Booth — Plaid Holiday Party 12.04.2026
 
-Streamlined live-event photo print booth for **Canon SELPHY CP1500 (RP-108 4x6")**, **Adobe Lightroom Classic**, and **Zenfolio** single-gallery sync.
+Streamlined hybrid photo print & roaming candid booth for **Canon SELPHY CP1500 (RP-108 4x6")**, **Adobe Lightroom Classic**, and **Zenfolio** single-gallery sync.
 
-## Workflow
-1. Shoot tethered into Lightroom Classic and cull keepers.
-2. Export keeper(s) (`Ctrl+Shift+E`) via **Party Print Booth** (`PartyPrintBooth.lrplugin`) in either mode:
-   - **Send to Booth HUD (Choose Print + Upload)** — operator picks print copies (`1`–`6`) or Digital Only (`0`).
-   - **Digital Gallery Only (0 Prints — Auto-Upload)** — skips HUD review and queues straight to Zenfolio.
-3. `src/compositor.py` saves the untouched original to `shoot_folders/originals/`, center-crops to 3:2 (`1800x1200`) or 2:3 (`1200x1800`) @ 300 DPI, and composites `assets/overlay.png` (horizontal layout) or `assets/overlay_portrait.png` (vertical stacked layout) inside `bleed_shrink_percent` into `shoot_folders/framed/`.
-4. On the **15.6" Operator HUD** (`http://localhost:8000`):
-   - **Single keeper**: press `1`–`6`, click `Digital Only`, or `Skip / Discard`.
-   - **Multi-keeper group burst**: compare thumbnails in the **Pending Keepers Filmstrip** (`ArrowLeft` / `ArrowRight`), pick the **1** pose to print (`1`–`6`)—with the burst checkbox enabled, all other waiting keepers in that group auto-queue as **Digital Only** to Zenfolio—or press `A` / click **All Digital Only**.
-5. `src/print_worker.py` paces one 4x6" copy at a time (~41s/print), tracks persistent paper tray (`18`) and ink ribbon (`54`) counts in SQLite, and auto-pauses before feeding when empty.
-6. `src/zenfolio_worker.py` uploads confirmed keepers asynchronously to the single event Zenfolio gallery without ever slowing down printing.
+## Workflow Modes
+1. **Booth Print + Upload (`hud_review`)**:
+   - Export keeper(s) from Lightroom Classic (`Ctrl+Shift+E`) to `http://localhost:8000/api/ingest-keeper`.
+   - `src/compositor.py` saves untouched originals to `shoot_folders/originals/` and Plaid-branded 3:2 (`1800x1200`) / 2:3 (`1200x1800`) @ 300 DPI framed masters to `shoot_folders/framed/`.
+   - On the **15.6" HUD**, compare bursts in the filmstrip (`ArrowLeft` / `ArrowRight`, or `Space` for fullscreen Guest Pose-Picker Lightbox), press `1`–`6` to print the chosen pose (sibling keepers auto-upload Digital Only), `0` for Digital Only, or `X`/`Delete` to discard.
+2. **Digital Gallery Only (`digital_only`)**:
+   - Framed with the Plaid overlay, 0 prints, queued straight to Zenfolio.
+3. **Roaming / Candid (`roaming_clean`)**:
+   - Skips 3:2 framing/cropping (`skip_framing=True`), keeps native camera aspect ratio (16:9 / 4:5 / 3:2) untouched in `originals/`, and uploads cleanly to Zenfolio (`upload_variant_override="original"`).
+   - Press `R` (or click **🚶 Roaming**) on the HUD to display the fullscreen Plaid Standby screen with live SELPHY countdown and an offline-generated Guest Gallery QR code (`/api/gallery-qr.svg`).
 
-## Customizing Overlays (`build_overlays.py`)
-Generate distinct landscape (`1800x1200`) and portrait (`1200x1800`) transparent PNG overlays from `config.json` (`overlay_branding`):
+## Plaid Brand Overlays (`build_overlays.py`)
+`assets/overlay.png` (`1800x1200`) and `assets/overlay_portrait.png` (`1200x1800`) use Plaid's official client assets in `assets/print_assets/` (`Logo-1-BW.png`, `Logo-2-BW.png` trimmed & tinted white, `#00172E`, `#02294B`, `#0B7BBC`, `#2097D0`, `#10D1B7`, `#CCCCFF`):
 ```bat
-%LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe build_overlays.py --title "HOLIDAY PARTY 2026" --subtitle "DECEMBER 2026"
-```
-Need to design custom overlays in Photoshop or Canva? Generate red/green CP1500 overspray & safe-zone template guides:
-```bat
-%LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe build_overlays.py --template-guide
+%LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe build_overlays.py
 ```
 
 ## Quick Start
-1. Run `setup_laptop.bat` (creates `%LOCALAPPDATA%\PartyPrintBooth\.venv`, installs `requirements.txt`, copies `config.example.json` to `config.json`, and checks Windows printers).
-2. Edit `config.json` with your Zenfolio credentials and set `"dry_run": false` for live printing.
-3. Verify Canon SELPHY CP1500 borderless settings:
-   ```bat
-   %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe list_printers.py
-   ```
-4. Verify Zenfolio connectivity:
-   ```bat
-   %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe test_zenfolio.py --upload-test
-   ```
-5. Double-click `run_booth.bat` to start the server and open the HUD.
+1. Run `setup_laptop.bat` (creates `%LOCALAPPDATA%\PartyPrintBooth\.venv`, installs `requirements.txt`, copies `config.example.json` to `config.json`, checks printers).
+2. Edit `config.json` with your Zenfolio credentials and `"dry_run": false` for live printing.
+3. Run `list_printers.py` to verify `BORDERLESS OK` on Canon SELPHY CP1500.
+4. Run `test_zenfolio.py --upload-test` to verify gallery `p143105713`.
+5. Double-click `run_booth.bat` (auto-restarts on unexpected exit, keeps Windows display/USB awake, monitors AC power).
 
-## Testing Offline (Dry-Run Mode)
+## Offline Dry-Run Testing
 Set `"dry_run": true` in `config.json`, start `run_booth.bat`, and run:
 ```bat
 %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe mock_shoot.py --group-burst 4 --label "Table 4"
-```
-Or test direct digital-only ingestion:
-```bat
-%LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe mock_shoot.py --count 2 --digital-only
+%LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe mock_shoot.py --count 2 --roaming
 ```

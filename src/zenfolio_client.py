@@ -95,7 +95,7 @@ class ZenfolioClient:
     USER_AGENT = "PartyPrintBooth/1.0"
     UPLOAD_URL_TTL_SECONDS = 1800.0  # Proactively refresh UploadUrl every 30 min
     RPC_TIMEOUT: Tuple[float, float] = (10.0, 30.0)
-    UPLOAD_TIMEOUT: Tuple[float, float] = (10.0, 90.0)
+    UPLOAD_TIMEOUT: Tuple[float, float] = (10.0, 180.0)
 
     def __init__(
         self,
@@ -113,6 +113,7 @@ class ZenfolioClient:
         self._session: requests.Session = session or requests.Session()
         self._owns_session: bool = session is None
         self._lock = threading.RLock()
+        self._meta_lock = threading.Lock()
         self._rpc_id: int = 0
         self.token: Optional[str] = None
         self._target: Optional[GalleryTarget] = None
@@ -127,8 +128,13 @@ class ZenfolioClient:
 
     @property
     def cached_target(self) -> Optional[GalleryTarget]:
-        with self._lock:
+        """Non-blocking snapshot of cached GalleryTarget (never blocks on I/O)."""
+        with self._meta_lock:
             return self._target
+
+    def _set_cached_target(self, target: Optional[GalleryTarget]) -> None:
+        with self._meta_lock:
+            self._target = target
 
     # --- Configuration helpers (never mutate config.json) ---
 
@@ -199,6 +205,47 @@ class ZenfolioClient:
         return None
 
     @staticmethod
+    def _strip_event_routing_segment(url: str) -> str:
+        """Normalize Zenfolio /<user>/e/<gallery> or /e/<gallery> URLs for public viewing."""
+        cleaned = (url or "").strip()
+        if not cleaned:
+            return ""
+        parts = urlsplit(cleaned)
+        path = parts.path or ""
+        new_path = re.sub(r"^/([^/]+)/e(/|$)", r"/\1\2", path)
+        if new_path == path:
+            new_path = re.sub(r"^/e(/|$)", r"/", path)
+        return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+    @staticmethod
+    def derive_public_gallery_url(
+        configured_url: str,
+        resolved_page_url: str = "",
+        configured_public_url: str = "",
+    ) -> str:
+        """
+        Derive the clean guest-facing gallery URL for QR codes & standby screens:
+        1. Explicit configured_public_url (if non-empty)
+        2. Resolved PageUrl from Zenfolio LoadPhotoSet (if non-empty)
+        3. Configured gallery_url with Zenfolio's /e/ routing segment stripped
+           (e.g. https://www.zenfolio.com/telis/e/p143105713 -> https://www.zenfolio.com/telis/p143105713)
+        """
+        pub = (configured_public_url or "").strip()
+        if pub:
+            return pub
+
+        resolved = (resolved_page_url or "").strip()
+        if resolved:
+            return ZenfolioClient._strip_event_routing_segment(resolved)
+
+        return ZenfolioClient._strip_event_routing_segment(configured_url)
+
+    @staticmethod
+    def _looks_like_html(text: str) -> bool:
+        low = (text or "").lower()
+        return any(tag in low for tag in ("<!doctype", "<html", "<head", "<body"))
+
+    @staticmethod
     def sanitize_remote_filename(filename: str, suffix: str = "") -> str:
         """Produce a clean ASCII JPEG filename with optional variant suffix."""
         base_name = Path(filename or "photo.jpg").name
@@ -234,8 +281,7 @@ class ZenfolioClient:
         if not text:
             raise ZenfolioTransientError("Zenfolio upload returned an empty response body")
 
-        lower = text.lower()
-        if "<html" in lower or "<!doctype" in lower:
+        if ZenfolioClient._looks_like_html(text):
             raise ZenfolioTransientError(
                 f"Zenfolio upload returned unexpected HTML response: {text[:160]}"
             )
@@ -331,6 +377,7 @@ class ZenfolioClient:
                     json=payload,
                     headers=headers,
                     timeout=self.RPC_TIMEOUT,
+                    allow_redirects=False,
                 )
             except (requests.Timeout, requests.ConnectionError) as exc:
                 raise ZenfolioTransientError(
@@ -341,8 +388,19 @@ class ZenfolioClient:
                     f"Zenfolio HTTP transport error during {method}: {exc}"
                 ) from exc
 
+            if 300 <= resp.status_code < 400:
+                location = resp.headers.get("Location", "") if hasattr(resp, "headers") else ""
+                raise ZenfolioTransientError(
+                    f"Zenfolio HTTP {resp.status_code} redirect on {method} "
+                    f"(possible venue Wi-Fi captive portal): {location[:160]}"
+                )
+
             if resp.status_code in (401, 403):
                 snippet = (resp.text or "")[:200]
+                if self._looks_like_html(snippet):
+                    raise ZenfolioTransientError(
+                        f"Captive portal / proxy HTML HTTP {resp.status_code} on {method}: {snippet}"
+                    )
                 if retry_on_auth_fail and method != "AuthenticatePlain":
                     logger.warning(
                         "Zenfolio HTTP %s on %s; re-authenticating and retrying once",
@@ -350,7 +408,7 @@ class ZenfolioClient:
                         method,
                     )
                     self.token = None
-                    self._target = None
+                    self._set_cached_target(None)
                     self.authenticate()
                     return self._call(
                         method,
@@ -362,14 +420,19 @@ class ZenfolioClient:
                     f"Zenfolio HTTP {resp.status_code} on {method}: {snippet}"
                 )
 
-            if resp.status_code == 429 or 500 <= resp.status_code < 600:
+            if resp.status_code in (407, 408, 429) or 500 <= resp.status_code < 600:
                 raise ZenfolioTransientError(
                     f"Zenfolio server HTTP {resp.status_code} on {method}: {(resp.text or '')[:200]}"
                 )
 
             if resp.status_code >= 400:
+                snippet = (resp.text or "")[:200]
+                if self._looks_like_html(snippet):
+                    raise ZenfolioTransientError(
+                        f"Unexpected proxy/captive HTML HTTP {resp.status_code} on {method}: {snippet}"
+                    )
                 raise ZenfolioPermanentError(
-                    f"Zenfolio HTTP {resp.status_code} on {method}: {(resp.text or '')[:200]}"
+                    f"Zenfolio HTTP {resp.status_code} on {method}: {snippet}"
                 )
 
             try:
@@ -398,7 +461,7 @@ class ZenfolioClient:
                             method,
                         )
                         self.token = None
-                        self._target = None
+                        self._set_cached_target(None)
                         self.authenticate()
                         return self._call(
                             method,
@@ -616,7 +679,7 @@ class ZenfolioClient:
                 photo_count=int(photoset.get("PhotoCount") or 0),
                 fetched_at=time.monotonic(),
             )
-            self._target = target
+            self._set_cached_target(target)
             return target
 
     # --- Binary JPEG Upload ---
@@ -637,7 +700,8 @@ class ZenfolioClient:
         path = Path(file_path)
         if not path.exists() or not path.is_file():
             raise ZenfolioPermanentError(f"Photo file not found: {path}")
-        if path.stat().st_size <= 0:
+        file_size = path.stat().st_size
+        if file_size <= 0:
             raise ZenfolioPermanentError(f"Photo file is empty (0 bytes): {path}")
 
         safe_filename = self.sanitize_remote_filename(filename or path.name)
@@ -653,6 +717,7 @@ class ZenfolioClient:
                     "X-Zenfolio-User-Agent": self.USER_AGENT,
                     "X-Zenfolio-Token": self.token or "",
                     "Content-Type": "image/jpeg",
+                    "Content-Length": str(file_size),
                 }
 
                 try:
@@ -662,6 +727,7 @@ class ZenfolioClient:
                             data=fh,
                             headers=headers,
                             timeout=self.UPLOAD_TIMEOUT,
+                            allow_redirects=False,
                         )
                 except (requests.Timeout, requests.ConnectionError) as exc:
                     raise ZenfolioTransientError(
@@ -675,7 +741,20 @@ class ZenfolioClient:
                 if resp.status_code in (200, 201):
                     return self.parse_upload_photo_id(resp.text)
 
+                if 300 <= resp.status_code < 400:
+                    location = resp.headers.get("Location", "") if hasattr(resp, "headers") else ""
+                    raise ZenfolioTransientError(
+                        f"Zenfolio upload HTTP {resp.status_code} redirect for {safe_filename} "
+                        f"(possible venue Wi-Fi captive portal): {location[:160]}"
+                    )
+
                 if resp.status_code in (401, 403):
+                    snippet = (resp.text or "")[:200]
+                    if self._looks_like_html(snippet):
+                        raise ZenfolioTransientError(
+                            f"Captive portal / proxy HTML HTTP {resp.status_code} uploading "
+                            f"{safe_filename}: {snippet}"
+                        )
                     if attempt == 0:
                         logger.warning(
                             "Zenfolio upload got HTTP %s for %s; re-authenticating and refreshing UploadUrl",
@@ -683,24 +762,31 @@ class ZenfolioClient:
                             safe_filename,
                         )
                         self.token = None
-                        self._target = None
+                        self._set_cached_target(None)
                         self.authenticate()
                         fresh_target = self.resolve_target_gallery(force_refresh=True)
                         active_upload_url = fresh_target.upload_url
                         continue
                     raise ZenfolioAuthError(
                         f"Zenfolio upload rejected with HTTP {resp.status_code} after re-auth: "
-                        f"{(resp.text or '')[:200]}"
+                        f"{snippet}"
                     )
 
-                if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                if resp.status_code in (407, 408, 429) or 500 <= resp.status_code < 600:
                     raise ZenfolioTransientError(
                         f"Zenfolio upload server HTTP {resp.status_code}: {(resp.text or '')[:200]}"
                     )
 
+                snippet = (resp.text or "")[:200]
+                if self._looks_like_html(snippet):
+                    raise ZenfolioTransientError(
+                        f"Unexpected proxy/captive HTML HTTP {resp.status_code} uploading "
+                        f"{safe_filename}: {snippet}"
+                    )
+
                 # Non-retryable client errors (400, 413, 415, etc.)
                 raise ZenfolioPermanentError(
-                    f"Zenfolio upload rejected HTTP {resp.status_code}: {(resp.text or '')[:200]}"
+                    f"Zenfolio upload rejected HTTP {resp.status_code}: {snippet}"
                 )
 
         raise ZenfolioTransientError(f"Upload failed unexpectedly for {safe_filename}")

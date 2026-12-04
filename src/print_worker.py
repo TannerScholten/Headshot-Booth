@@ -578,8 +578,13 @@ class PrintWorker:
             return True
         if latest["print_status"] in ("cancelled", "discarded"):
             return True
-        if int(latest["copies_requested"]) <= copies_before:
+        latest_req = int(latest["copies_requested"])
+        if latest_req <= copies_before:
             return True
+        # Live-refresh _total_copies so '+1 Copy' clicked mid-print updates HUD immediately
+        with self._lock:
+            if self._current_job_id == job_id:
+                self._total_copies = latest_req
         return False
 
     def _consume_cancel_signal(self, job_id: int, copies_before: int) -> bool:
@@ -614,8 +619,21 @@ class PrintWorker:
                     logger.info("Dry-run Job id=%d cancelled pre-intake (%.2fs); 0 sheets charged.", job_id, elapsed)
                     db.mark_job_print_cancelled_unprinted(job_id)
                 else:
-                    logger.info("Dry-run Job id=%d cancelled mid-pass (%.2fs); 1 sheet charged.", job_id, elapsed)
-                    db.record_copy_printed(job_id, cancelled=True)
+                    remaining_eject = max(0.0, cycle - elapsed)
+                    logger.info(
+                        "Dry-run Job id=%d cancelled mid-pass (%.2fs); waiting %.2fs simulated ejection (1 sheet charged).",
+                        job_id,
+                        elapsed,
+                        remaining_eject,
+                    )
+                    eject_deadline = time.monotonic() + remaining_eject
+                    while not self._stop_event.is_set():
+                        rem = eject_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._stop_event.wait(timeout=min(0.2, rem))
+                    if not self._stop_event.is_set():
+                        db.record_copy_printed(job_id, cancelled=True)
                 return
 
             if elapsed >= cycle:
@@ -663,14 +681,31 @@ class PrintWorker:
 
         hprinter = None
         try:
-            hprinter = win32print.OpenPrinter(printer_name)
             while not self._stop_event.is_set():
                 elapsed = time.monotonic() - t_submit
 
-                # Inspect Windows Print Spooler queue & printer status
-                matching_job, p_status, p_attrs = self._query_spooler_state(
-                    hprinter, doc_name, spooler_job_id
-                )
+                # Inspect Windows Print Spooler queue & printer status with transient USB/RPC resilience
+                matching_job = None
+                p_status = 0
+                p_attrs = 0
+                spool_query_error: Optional[str] = None
+
+                try:
+                    if hprinter is None:
+                        hprinter = win32print.OpenPrinter(printer_name)
+                    matching_job, p_status, p_attrs = self._query_spooler_state(
+                        hprinter, doc_name, spooler_job_id
+                    )
+                except _WIN32_ERRORS as exc:
+                    spool_query_error = f"WinSpool communication error on '{printer_name}': {exc}"
+                    logger.warning(spool_query_error)
+                    if hprinter is not None:
+                        try:
+                            win32print.ClosePrinter(hprinter)
+                        except _WIN32_ERRORS:
+                            pass
+                        hprinter = None
+
                 if matching_job is not None:
                     seen_in_spooler = True
                     jid_found = matching_job.get("JobId")
@@ -688,7 +723,7 @@ class PrintWorker:
                         deleted_ok = self._try_delete_spooler_job(printer_name, spooler_job_id, doc_name)
 
                     already_printing_hw = bool(j_status & JOB_STATUS_PRINTING) or (
-                        seen_in_spooler and matching_job is None
+                        seen_in_spooler and matching_job is None and spool_query_error is None
                     )
                     if deleted_ok and elapsed < intake_grace and not already_printing_hw:
                         logger.info("Job id=%d aborted in spooler before hardware intake; 0 sheets charged.", job_id)
@@ -708,11 +743,12 @@ class PrintWorker:
                         if rem <= 0:
                             break
                         self._stop_event.wait(timeout=min(0.25, rem))
-                    db.record_copy_printed(job_id, cancelled=True)
+                    if not self._stop_event.is_set():
+                        db.record_copy_printed(job_id, cancelled=True)
                     return
 
-                # 2. Check hardware / spooler fault flags (debounced 2.0s)
-                fault_msg = decode_spooler_fault(j_status, p_status, p_attrs)
+                # 2. Check hardware / spooler fault flags or transient WinSpool error (debounced 2.0s)
+                fault_msg = spool_query_error or decode_spooler_fault(j_status, p_status, p_attrs)
                 if fault_msg:
                     if fault_started_at is None:
                         fault_started_at = time.monotonic()
@@ -735,8 +771,8 @@ class PrintWorker:
                     db.pause_on_printer_error(job_id, err, fatal=True)
                     return
 
-                # 4. Hybrid completion: spooler empty AND 41s physical cycle elapsed
-                spooler_done = (
+                # 4. Hybrid completion: spooler empty (without query error) AND 41s physical cycle elapsed
+                spooler_done = spool_query_error is None and (
                     (matching_job is None and elapsed >= 0.6)
                     or bool(
                         matching_job is not None

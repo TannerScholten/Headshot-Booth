@@ -341,8 +341,9 @@ def process_keeper_bytes(
     original_filename: str,
     job_number: int,
     cfg: Optional[Any] = None,
+    skip_framing: bool = False,
 ) -> CompositeResult:
-    """Decode, orient, crop, overlay, and atomically persist original + framed JPEGs."""
+    """Decode, orient, crop/overlay (unless skip_framing=True), and atomically persist JPEGs."""
     if not raw_bytes:
         raise ValueError("Cannot process empty image payload.")
 
@@ -356,18 +357,37 @@ def process_keeper_bytes(
     except Exception as exc:
         raise ValueError(f"Invalid or unreadable image data for '{original_filename}': {exc}") from exc
 
+    orientation = "landscape" if oriented_rgb.width >= oriented_rgb.height else "portrait"
+    filename = build_canonical_filename(job_number, original_filename)
+    originals_dir = _resolve_path(getattr(active_cfg, "originals_dir", None), "shoot_folders/originals")
+    original_dest = originals_dir / filename
+
+    # Roaming / candid unframed bypass: preserve full sensor pixels & aspect ratio untouched.
+    if skip_framing:
+        _atomic_write_bytes(original_dest, raw_bytes)
+        resolved_orig = str(original_dest.resolve())
+        return CompositeResult(
+            job_number=int(job_number),
+            filename=filename,
+            original_path=resolved_orig,
+            framed_path=resolved_orig,
+            orientation=orientation,
+            width=int(oriented_rgb.width),
+            height=int(oriented_rgb.height),
+            overlay_applied=False,
+            bleed_shrink_percent=0.0,
+        )
+
     cfg_w = int(getattr(active_cfg, "output_width", 1800))
     cfg_h = int(getattr(active_cfg, "output_height", 1200))
     long_edge = max(cfg_w, cfg_h)
     short_edge = min(cfg_w, cfg_h)
 
-    if oriented_rgb.width >= oriented_rgb.height:
-        orientation = "landscape"
+    if orientation == "landscape":
         target_w, target_h = long_edge, short_edge
         raw_ov = getattr(active_cfg, "overlay_path", "assets/overlay.png")
         bleed_shrink = clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 2.5))
     else:
-        orientation = "portrait"
         target_w, target_h = short_edge, long_edge
         raw_ov = getattr(active_cfg, "overlay_portrait_path", "assets/overlay_portrait.png")
         bleed_shrink = _resolve_portrait_bleed_shrink(active_cfg)
@@ -408,11 +428,7 @@ def process_keeper_bytes(
             ov_path,
         )
 
-    filename = build_canonical_filename(job_number, original_filename)
-    originals_dir = _resolve_path(getattr(active_cfg, "originals_dir", None), "shoot_folders/originals")
     framed_dir = _resolve_path(getattr(active_cfg, "framed_dir", None), "shoot_folders/framed")
-
-    original_dest = originals_dir / filename
     framed_dest = framed_dir / filename
 
     _atomic_write_bytes(original_dest, raw_bytes)
@@ -439,6 +455,7 @@ def process_keeper_file(
     source_path: str | Path,
     job_number: int,
     cfg: Optional[Any] = None,
+    skip_framing: bool = False,
 ) -> CompositeResult:
     """Convenience wrapper that reads bytes from an existing file path."""
     path_obj = Path(source_path)
@@ -448,4 +465,5 @@ def process_keeper_file(
         original_filename=path_obj.name,
         job_number=job_number,
         cfg=cfg,
+        skip_framing=skip_framing,
     )

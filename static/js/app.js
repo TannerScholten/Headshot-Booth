@@ -19,6 +19,7 @@ let labelDirtyForJobId = null;
 const connDot = document.getElementById("conn-dot");
 const printerStatusPill = document.getElementById("printer-status-pill");
 const queueEtaPill = document.getElementById("queue-eta-pill");
+const batteryWarningPill = document.getElementById("battery-warning-pill");
 const trayCard = document.getElementById("tray-card");
 const trayCountEl = document.getElementById("tray-count");
 const ribbonCard = document.getElementById("ribbon-card");
@@ -28,6 +29,7 @@ const btnPauseResume = document.getElementById("btn-pause-resume");
 const zfUploadedEl = document.getElementById("zf-uploaded");
 const zfPendingEl = document.getElementById("zf-pending");
 const zfFailedEl = document.getElementById("zf-failed");
+const zfOfflineNote = document.getElementById("zf-offline-note");
 const btnZfToggle = document.getElementById("btn-zf-toggle");
 const btnZfRetry = document.getElementById("btn-zf-retry");
 const btnChime = document.getElementById("btn-chime");
@@ -43,6 +45,7 @@ const keeperJobBadge = document.getElementById("keeper-job-badge");
 const keeperOrientBadge = document.getElementById("keeper-orient-badge");
 const keeperWaitingBadge = document.getElementById("keeper-waiting-badge");
 const keeperStatusNote = document.getElementById("keeper-status-note");
+const btnOpenLightbox = document.getElementById("btn-open-lightbox");
 const pendingFilmstrip = document.getElementById("pending-filmstrip");
 const burstBar = document.getElementById("burst-bar");
 const chkBurstDigital = document.getElementById("chk-burst-digital");
@@ -60,6 +63,25 @@ const btnReprintLatest = document.getElementById("btn-reprint-latest");
 
 const queueSummaryEl = document.getElementById("queue-summary");
 const queueListEl = document.getElementById("queue-list");
+
+const roamingOverlay = document.getElementById("roaming-overlay");
+const roamingEventTitle = document.getElementById("roaming-event-title");
+const roamingPrintEta = document.getElementById("roaming-print-eta");
+const roamingIngestStat = document.getElementById("roaming-ingest-stat");
+const roamingGalleryUrl = document.getElementById("roaming-gallery-url");
+
+const qrModal = document.getElementById("qr-modal");
+const modalQrUrl = document.getElementById("modal-qr-url");
+
+const lightboxModal = document.getElementById("lightbox-modal");
+const lbJobBadge = document.getElementById("lb-job-badge");
+const lbOrientBadge = document.getElementById("lb-orient-badge");
+const lbWaitingBadge = document.getElementById("lb-waiting-badge");
+const lbLabelText = document.getElementById("lb-label-text");
+const lbPreviewImg = document.getElementById("lb-preview-img");
+const lbPrevBtn = document.getElementById("lb-prev-btn");
+const lbNextBtn = document.getElementById("lb-next-btn");
+const lbFooterPending = document.getElementById("lb-footer-pending");
 
 document.addEventListener("DOMContentLoaded", () => {
     updateChimeButton();
@@ -80,19 +102,22 @@ function setupBurstCheckbox() {
     });
 }
 
-// --- Hotkeys (strictly suppressed when typing in inputs/textareas/selects) ---
 function isTypingElement(el) {
     if (!el) return false;
     const tag = el.tagName;
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
 }
 
+function isVisible(el) {
+    return Boolean(el && !el.classList.contains("hidden"));
+}
+
 function setupKeyboardShortcuts() {
     document.addEventListener("keydown", (e) => {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-        const modal = document.getElementById("consumables-modal");
-        if (modal && !modal.classList.contains("hidden")) {
+        const consModal = document.getElementById("consumables-modal");
+        if (isVisible(consModal)) {
             if (e.key === "Escape") {
                 e.preventDefault();
                 closeConsumablesModal();
@@ -100,9 +125,73 @@ function setupKeyboardShortcuts() {
             return;
         }
 
+        if (isVisible(qrModal)) {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                closeQrModal();
+            }
+            return;
+        }
+
+        if (isVisible(roamingOverlay)) {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                closeRoamingOverlay();
+            }
+            return;
+        }
+
         if (isTypingElement(e.target) || isTypingElement(document.activeElement)) {
             if (e.key === "Escape") {
                 document.activeElement.blur();
+            }
+            return;
+        }
+
+        // Lightbox-specific controls
+        if (isVisible(lightboxModal)) {
+            if (e.key === "Escape" || e.key === " ") {
+                e.preventDefault();
+                closeLightbox();
+                return;
+            }
+            if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault();
+                stepPendingSelection(e.key === "ArrowRight" ? 1 : -1);
+                return;
+            }
+            if (e.key >= "1" && e.key <= "6" && currentKeeperId && currentKeeperMode === "pending") {
+                e.preventDefault();
+                confirmSelectedKeeper(parseInt(e.key, 10));
+                return;
+            }
+            if (e.key === "0" && currentKeeperId && currentKeeperMode === "pending") {
+                e.preventDefault();
+                confirmSelectedKeeper(0);
+                return;
+            }
+            return;
+        }
+
+        // Main HUD hotkeys
+        if (e.key === " ") {
+            if (currentKeeperId) {
+                e.preventDefault();
+                openLightbox();
+            }
+            return;
+        }
+
+        if (e.key === "r" || e.key === "R") {
+            e.preventDefault();
+            openRoamingOverlay();
+            return;
+        }
+
+        if (e.key === "x" || e.key === "X" || e.key === "Delete") {
+            if (currentKeeperId && currentKeeperMode === "pending") {
+                e.preventDefault();
+                discardKeeper();
             }
             return;
         }
@@ -116,7 +205,7 @@ function setupKeyboardShortcuts() {
             return;
         }
 
-        if ((e.key === "a" || e.key === "A")) {
+        if (e.key === "a" || e.key === "A") {
             const pendingJobs = latestState?.pending_copies_jobs || [];
             if (pendingJobs.length > 1) {
                 e.preventDefault();
@@ -187,17 +276,15 @@ function playChime() {
         const osc = sharedAudioCtx.createOscillator();
         const gain = sharedAudioCtx.createGain();
         osc.type = "sine";
-        osc.frequency.setValueAtTime(659.25, now); // E5
-        osc.frequency.setValueAtTime(880.0, now + 0.08); // A5
+        osc.frequency.setValueAtTime(659.25, now);
+        osc.frequency.setValueAtTime(880.0, now + 0.08);
         gain.gain.setValueAtTime(0.14, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
         osc.connect(gain);
         gain.connect(sharedAudioCtx.destination);
         osc.start(now);
         osc.stop(now + 0.34);
-    } catch (_) {
-        // Ignore if browser blocks autoplay before user interaction
-    }
+    } catch (_) {}
 }
 
 function toggleFullscreen() {
@@ -239,6 +326,7 @@ function renderState(state) {
     renderPauseBanner(state);
     renderLatestKeeper(state);
     renderQueueList(state);
+    renderRoamingAndModals(state);
 }
 
 function formatEta(seconds) {
@@ -253,6 +341,7 @@ function formatEta(seconds) {
 function renderTopBar(state) {
     const booth = state.booth_state || {};
     const printer = state.printer || {};
+    const power = state.power || {};
     const zf = state.zenfolio_summary || {};
     const counts = zf.counts || {};
 
@@ -275,6 +364,16 @@ function renderTopBar(state) {
     }
 
     queueEtaPill.textContent = formatEta(state.queue_eta_seconds);
+
+    if (power.on_battery) {
+        const pct = power.battery_percent !== null && power.battery_percent !== undefined
+            ? ` (${power.battery_percent}%)`
+            : "";
+        batteryWarningPill.textContent = `🔋 ON BATTERY${pct} — CHECK AC`;
+        batteryWarningPill.classList.remove("hidden");
+    } else {
+        batteryWarningPill.classList.add("hidden");
+    }
 
     const trayCap = printer.tray_capacity || 18;
     const ribbonCap = printer.ribbon_capacity || 54;
@@ -309,6 +408,9 @@ function renderTopBar(state) {
     btnZfRetry.classList.toggle("hidden", failed === 0);
 
     const zfEnabled = Boolean(booth.zenfolio_enabled);
+    const showOfflineNote = zfEnabled && (zf.state === "offline_backoff" || zf.online === false);
+    zfOfflineNote.classList.toggle("hidden", !showOfflineNote);
+
     if (!zfEnabled) {
         btnZfToggle.textContent = "☁ Sync: OFF";
         btnZfToggle.className = "btn btn-md btn-secondary";
@@ -382,6 +484,16 @@ function renderPauseBanner(state) {
             btn.onclick = swapRibbon;
             pauseBannerActions.appendChild(btn);
         }
+    } else if (reason === "crash_recovery") {
+        pauseBanner.classList.add("alert-critical");
+        pauseBannerIcon.textContent = "🔁";
+        pauseBannerTitle.textContent = "PREVIOUS SESSION INTERRUPTED MID-PRINT";
+        pauseBannerSub.textContent = "Verify paper tray / ejected sheet on Canon SELPHY CP1500, then click Resume Queue.";
+        const btn = document.createElement("button");
+        btn.className = "btn btn-lg btn-success";
+        btn.textContent = "▶ Resume Queue";
+        btn.onclick = resumeQueue;
+        pauseBannerActions.appendChild(btn);
     } else if (reason === "printer_error") {
         pauseBanner.classList.add("alert-critical");
         pauseBannerIcon.textContent = "⚠️";
@@ -407,7 +519,10 @@ function renderPauseBanner(state) {
 
 function selectPendingKeeper(jobId) {
     selectedPendingJobId = jobId;
-    if (latestState) renderLatestKeeper(latestState);
+    if (latestState) {
+        renderLatestKeeper(latestState);
+        renderRoamingAndModals(latestState);
+    }
 }
 
 function stepPendingSelection(delta) {
@@ -462,7 +577,6 @@ function renderLatestKeeper(state) {
     const pendingJobs = state.pending_copies_jobs || [];
     const allJobs = state.jobs || [];
 
-    // Audio chime when a brand new keeper arrives
     const maxPendingId = pendingJobs.reduce((acc, j) => Math.max(acc, j.id), 0);
     if (maxPendingId > lastSeenMaxPendingId) {
         if (lastSeenMaxPendingId > 0 || pendingJobs.length > 0) {
@@ -495,6 +609,7 @@ function renderLatestKeeper(state) {
         keeperJobBadge.classList.add("hidden");
         keeperOrientBadge.classList.add("hidden");
         keeperWaitingBadge.classList.add("hidden");
+        btnOpenLightbox.classList.add("hidden");
         keeperStatusNote.textContent = "Waiting for export...";
         keeperEmpty.classList.remove("hidden");
         keeperPreviewImg.classList.add("hidden");
@@ -508,6 +623,7 @@ function renderLatestKeeper(state) {
 
     keeperEmpty.classList.add("hidden");
     keeperPreviewImg.classList.remove("hidden");
+    btnOpenLightbox.classList.remove("hidden");
     const desiredSrc = `/api/jobs/${targetJob.id}/preview?type=framed&v=${encodeURIComponent(targetJob.updated_at || targetJob.id)}`;
     if (keeperPreviewImg.dataset.jobSrc !== desiredSrc) {
         keeperPreviewImg.dataset.jobSrc = desiredSrc;
@@ -530,12 +646,12 @@ function renderLatestKeeper(state) {
 
     if (mode === "pending") {
         keeperStatusNote.textContent = pendingJobs.length > 1
-            ? "Pick photo (←/→) then tap 1-6 to print"
-            : "Tap 1-6 (or press keys 1-6) to print";
+            ? "Pick photo (←/→ or Space) then 1-6"
+            : "Tap 1-6 (or Space to expand)";
         keeperStatusNote.style.color = "#fcd34d";
     } else {
         keeperStatusNote.textContent = formatPrintStatusLabel(targetJob);
-        keeperStatusNote.style.color = "#34d399";
+        keeperStatusNote.style.color = "#10d1b7";
     }
 
     if (jobChanged || (document.activeElement !== keeperLabelInput && labelDirtyForJobId !== targetJob.id)) {
@@ -574,6 +690,7 @@ function formatPrintStatusLabel(job) {
     if (st === "queued") return `Queued (${job.copies_printed}/${job.copies_requested})`;
     if (st === "paused") return `Paused (${job.copies_printed}/${job.copies_requested})`;
     if (st === "completed") {
+        if (job.job_mode === "roaming") return "Roaming Candid (Unframed)";
         return job.copies_requested === 0
             ? "Digital Only (0 prints)"
             : `Printed ${job.copies_printed}/${job.copies_requested}`;
@@ -607,7 +724,7 @@ function renderQueueList(state) {
             return job.copies_requested > 0 || ["pending_copies", "queued", "printing", "paused"].includes(job.print_status);
         }
         if (queueFilter === "digital") {
-            return job.copies_requested === 0 && job.print_status === "completed";
+            return (job.copies_requested === 0 && job.print_status === "completed") || job.job_mode === "roaming";
         }
         return true;
     });
@@ -665,6 +782,7 @@ function renderQueueList(state) {
                         <div class="queue-card-time">${formatShortTime(job.created_at)}</div>
                     </div>
                     <div class="queue-badges">
+                        ${job.job_mode === "roaming" ? `<span class="mode-chip mode-chip-roaming">ROAMING</span>` : ""}
                         <span class="q-badge ${pBadgeClass}">${escapeHtml(formatPrintStatusLabel(job))}</span>
                         <span class="zf-badge zf-badge-${escapeHtml(zfStatus)}" title="${escapeHtml(job.zenfolio_error || '')}">${escapeHtml(zfText)}</span>
                     </div>
@@ -680,6 +798,117 @@ function renderQueueList(state) {
             </div>
         `;
     }).join("");
+}
+
+// --- Roaming Overlay, QR Modal & Guest Pose-Picker Lightbox ---
+function renderRoamingAndModals(state) {
+    const zf = state.zenfolio_summary || {};
+    const publicUrl = zf.public_gallery_url || zf.gallery_url || "https://www.zenfolio.com/telis/p143105713";
+    if (roamingGalleryUrl) roamingGalleryUrl.textContent = publicUrl;
+    if (modalQrUrl) modalQrUrl.textContent = publicUrl;
+    if (roamingEventTitle && state.event_name) {
+        if (/plaid\s+holiday\s+party/i.test(state.event_name)) {
+            roamingEventTitle.innerHTML = '<span class="serif-roman">Plaid</span> <span class="serif-italic">Holiday Party</span>';
+        } else {
+            roamingEventTitle.textContent = state.event_name;
+        }
+    }
+
+    const rem = state.remaining_copies || 0;
+    const eta = Math.max(0, Math.round(state.queue_eta_seconds || 0));
+    if (roamingPrintEta) {
+        if (rem > 0) {
+            roamingPrintEta.textContent = `Printing in progress: ${rem} copy${rem > 1 ? "s" : ""} remaining (${formatEta(eta)})`;
+        } else {
+            roamingPrintEta.textContent = "SELPHY Print Station Ready";
+        }
+    }
+    const pendingCount = (state.pending_copies_jobs || []).length;
+    const totalCount = (state.jobs || []).length;
+    if (roamingIngestStat) {
+        roamingIngestStat.textContent = `Photos captured tonight: ${totalCount}${pendingCount > 0 ? ` • ${pendingCount} waiting for print choice` : ""}`;
+    }
+
+    if (isVisible(lightboxModal)) {
+        syncLightboxContent(state);
+    }
+}
+
+function openRoamingOverlay() {
+    roamingOverlay.classList.remove("hidden");
+    const img = document.getElementById("roaming-qr-img");
+    if (img) img.src = `/api/gallery-qr.svg?t=${Date.now()}`;
+    if (latestState) renderRoamingAndModals(latestState);
+}
+
+function closeRoamingOverlay() {
+    roamingOverlay.classList.add("hidden");
+}
+
+function openQrModal() {
+    qrModal.classList.remove("hidden");
+    const img = document.getElementById("modal-qr-img");
+    if (img) img.src = `/api/gallery-qr.svg?t=${Date.now()}`;
+    if (latestState) renderRoamingAndModals(latestState);
+}
+
+function closeQrModal() {
+    qrModal.classList.add("hidden");
+}
+
+function copyPublicGalleryUrl() {
+    const url = modalQrUrl?.textContent || "";
+    if (!url) return;
+    navigator.clipboard.writeText(url).then(() => {
+        showToast("Copied guest gallery URL", "success");
+    }).catch(() => {
+        showToast(url, "info");
+    });
+}
+
+function openLightbox() {
+    if (!currentKeeperId) return;
+    lightboxModal.classList.remove("hidden");
+    if (latestState) syncLightboxContent(latestState);
+}
+
+function closeLightbox() {
+    lightboxModal.classList.add("hidden");
+}
+
+function syncLightboxContent(state) {
+    const pendingJobs = state.pending_copies_jobs || [];
+    const allJobs = state.jobs || [];
+    const targetJob = pendingJobs.find((j) => j.id === currentKeeperId)
+        || allJobs.find((j) => j.id === currentKeeperId);
+
+    if (!targetJob) {
+        closeLightbox();
+        return;
+    }
+
+    lbJobBadge.textContent = `#${String(targetJob.job_number).padStart(4, "0")}`;
+    lbOrientBadge.textContent = targetJob.orientation === "portrait" ? "2:3 PORTRAIT" : "3:2 LANDSCAPE";
+    lbLabelText.textContent = targetJob.label || targetJob.filename || "";
+
+    const desiredSrc = `/api/jobs/${targetJob.id}/preview?type=framed&v=${encodeURIComponent(targetJob.updated_at || targetJob.id)}`;
+    if (lbPreviewImg.dataset.lbSrc !== desiredSrc) {
+        lbPreviewImg.dataset.lbSrc = desiredSrc;
+        lbPreviewImg.src = desiredSrc;
+    }
+
+    const multiPending = currentKeeperMode === "pending" && pendingJobs.length > 1;
+    lbPrevBtn.classList.toggle("hidden", !multiPending);
+    lbNextBtn.classList.toggle("hidden", !multiPending);
+    if (multiPending) {
+        const idx = pendingJobs.findIndex((j) => j.id === targetJob.id) + 1;
+        lbWaitingBadge.classList.remove("hidden");
+        lbWaitingBadge.textContent = `${idx} of ${pendingJobs.length}`;
+    } else {
+        lbWaitingBadge.classList.add("hidden");
+    }
+
+    lbFooterPending.classList.toggle("hidden", currentKeeperMode !== "pending");
 }
 
 // --- API Actions ---
@@ -727,6 +956,7 @@ async function confirmSelectedKeeper(copies) {
         }
         labelDirtyForJobId = null;
         selectedPendingJobId = null;
+        if (isVisible(lightboxModal)) closeLightbox();
         await pollState();
     } catch (err) {
         showToast(err.message, "error");

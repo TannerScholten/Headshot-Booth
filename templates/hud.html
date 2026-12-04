@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Party Print Booth — {{ event_name }}</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=3.1">
+    <link rel="stylesheet" href="/static/css/style.css?v=3.2">
 </head>
 <body>
     <div class="hud-shell">
@@ -17,6 +17,7 @@
                     <div class="printer-meta">
                         <span class="status-pill" id="printer-status-pill">Connecting...</span>
                         <span class="eta-pill" id="queue-eta-pill">ETA: Idle</span>
+                        <span class="battery-pill hidden" id="battery-warning-pill">🔋 ON BATTERY — CHECK AC</span>
                     </div>
                 </div>
             </div>
@@ -42,10 +43,13 @@
                 </button>
 
                 <div class="zenfolio-bar">
-                    <div class="zf-counts" id="zf-counts" title="Zenfolio Gallery Sync Status">
-                        <span class="zf-pill zf-ok" id="zf-uploaded">0 Synced</span>
-                        <span class="zf-pill zf-pending" id="zf-pending">0 Pending</span>
-                        <span class="zf-pill zf-err hidden" id="zf-failed">0 Failed</span>
+                    <div class="zf-info-col">
+                        <div class="zf-counts" id="zf-counts" title="Zenfolio Gallery Sync Status">
+                            <span class="zf-pill zf-ok" id="zf-uploaded">0 Synced</span>
+                            <span class="zf-pill zf-pending" id="zf-pending">0 Pending</span>
+                            <span class="zf-pill zf-err hidden" id="zf-failed">0 Failed</span>
+                        </div>
+                        <div class="zf-offline-note hidden" id="zf-offline-note">Saved locally — auto-syncs when online</div>
                     </div>
                     <button class="btn btn-md btn-secondary" id="btn-zf-toggle" onclick="toggleZenfolioSync()" title="Toggle background Zenfolio uploads">
                         ☁ Sync: ON
@@ -56,6 +60,12 @@
                 </div>
 
                 <div class="utility-btns">
+                    <button class="btn btn-md btn-roaming" id="btn-roaming-mode" onclick="openRoamingOverlay()" title="Roaming Standby Screen (Hotkey: R)">
+                        🚶 Roaming
+                    </button>
+                    <button class="btn btn-md btn-secondary" id="btn-gallery-qr" onclick="openQrModal()" title="Show Guest Gallery QR Code">
+                        📱 QR
+                    </button>
                     <button class="btn btn-icon-only btn-secondary" id="btn-chime" onclick="toggleChime()" title="Toggle arrival chime">🔔</button>
                     <button class="btn btn-icon-only btn-secondary" id="btn-fullscreen" onclick="toggleFullscreen()" title="Toggle Fullscreen (F11)">⛶</button>
                 </div>
@@ -73,7 +83,7 @@
             </div>
         </div>
 
-        <!-- Prominent Consumables / Printer Pause / Overlay Warning Banner -->
+        <!-- Prominent Consumables / Printer Pause / Crash Recovery / Overlay Warning Banner -->
         <div class="alert-banner hidden" id="pause-banner">
             <div class="alert-content">
                 <span class="alert-icon" id="pause-banner-icon">⚠️</span>
@@ -96,7 +106,10 @@
                         <span class="orient-badge hidden" id="keeper-orient-badge">3:2</span>
                         <span class="waiting-badge hidden" id="keeper-waiting-badge">1 waiting</span>
                     </div>
-                    <div class="keeper-status-note" id="keeper-status-note">Waiting for export...</div>
+                    <div class="keeper-header-actions">
+                        <div class="keeper-status-note" id="keeper-status-note">Waiting for export...</div>
+                        <button class="btn btn-sm btn-secondary hidden" id="btn-open-lightbox" onclick="openLightbox()" title="Guest Pose Picker (Space)">⛶ Expand</button>
+                    </div>
                 </div>
 
                 <!-- Pending Keepers Filmstrip (Compare burst & pick which 1 to print) -->
@@ -119,7 +132,7 @@
                         <div class="empty-title">Ready for Lightroom Export</div>
                         <div class="empty-sub">Select keepers in Lightroom Classic and press <strong>Ctrl+Shift+E</strong> (Party Print Booth)</div>
                     </div>
-                    <img id="keeper-preview-img" class="keeper-preview hidden" alt="Latest Keeper Framed Preview">
+                    <img id="keeper-preview-img" class="keeper-preview hidden" alt="Latest Keeper Framed Preview" onclick="openLightbox()" title="Click or press Space for Guest Pose-Picker Lightbox">
                 </div>
 
                 <div class="keeper-controls" id="keeper-controls">
@@ -149,8 +162,8 @@
                         <button class="btn btn-lg btn-digital" id="btn-digital-only" onclick="confirmSelectedKeeper(0)">
                             ☁ Digital Only (0 Prints)
                         </button>
-                        <button class="btn btn-lg btn-discard" id="btn-discard-keeper" onclick="discardKeeper()">
-                            ✕ Skip / Discard
+                        <button class="btn btn-lg btn-discard" id="btn-discard-keeper" onclick="discardKeeper()" title="Hotkey: X or Delete">
+                            ✕ Skip / Discard (X)
                         </button>
                         <button class="btn btn-lg btn-primary hidden" id="btn-reprint-latest" onclick="reprintLatest()">
                             +1 Copy Reprint
@@ -169,7 +182,7 @@
                         <div class="queue-filter-pills">
                             <button class="filter-pill active" id="qfilter-all" onclick="setQueueFilter('all')">All</button>
                             <button class="filter-pill" id="qfilter-print" onclick="setQueueFilter('print')">Print Queue</button>
-                            <button class="filter-pill" id="qfilter-digital" onclick="setQueueFilter('digital')">Digital Only</button>
+                            <button class="filter-pill" id="qfilter-digital" onclick="setQueueFilter('digital')">Digital / Roaming</button>
                         </div>
                         <span class="queue-summary" id="queue-summary">0 active</span>
                     </div>
@@ -180,6 +193,92 @@
                 </div>
             </section>
         </main>
+    </div>
+
+    <!-- Guest Roaming / Away Standby Fullscreen Overlay (Anthropologie x Plaid Aesthetic) -->
+    <div class="roaming-overlay hidden" id="roaming-overlay">
+        <div class="roaming-card">
+            <div class="roaming-scallop-top" aria-hidden="true"></div>
+            <div class="roaming-top">
+                <span class="roaming-badge">✦ PHOTOGRAPHER ROAMING THE PARTY ✦</span>
+                <button class="btn btn-md btn-secondary" onclick="closeRoamingOverlay()">✕ Exit Standby (Esc)</button>
+            </div>
+            <div class="roaming-main">
+                <div class="roaming-copy">
+                    <div class="roaming-twinkle-row" aria-hidden="true">
+                        <span class="twinkle-mint">✦</span>
+                        <span class="twinkle-lav">✧</span>
+                        <span class="twinkle-cyan">✦</span>
+                    </div>
+                    <h2 class="roaming-title" id="roaming-event-title">
+                        <span class="serif-roman">Plaid</span> <span class="serif-italic">Holiday Party</span>
+                    </h2>
+                    <div class="roaming-date-pill">12 · 04 · 2026</div>
+                    <p class="roaming-subtitle">
+                        Capturing joyful candid moments around the celebration! Scan the keepsake QR code to view and download tonight's full digital gallery right on your phone.
+                    </p>
+                    <div class="roaming-live-box">
+                        <div class="roaming-print-eta" id="roaming-print-eta">SELPHY Print Station Ready</div>
+                        <div class="roaming-ingest-stat" id="roaming-ingest-stat">Keepers tonight: 0</div>
+                    </div>
+                </div>
+                <div class="roaming-qr-panel">
+                    <div class="qr-frame-lg qr-keepsake-frame">
+                        <img id="roaming-qr-img" src="/api/gallery-qr.svg" alt="Guest Gallery QR Code">
+                    </div>
+                    <div class="roaming-qr-caption">✦ SCAN FOR DIGITAL GALLERY ✦</div>
+                    <div class="roaming-url" id="roaming-gallery-url">https://www.zenfolio.com/telis/p143105713</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Gallery QR Modal (Anthropologie x Plaid Aesthetic) -->
+    <div class="modal-overlay hidden" id="qr-modal">
+        <div class="modal-card modal-qr">
+            <div class="modal-header">
+                <h3 class="qr-modal-heading"><span class="serif-roman">Plaid</span> <span class="serif-italic">Holiday Party</span></h3>
+                <button class="modal-close" onclick="closeQrModal()">✕</button>
+            </div>
+            <div class="qr-modal-body">
+                <div class="qr-modal-kicker">✦ 12 · 04 · 2026 DIGITAL KEEPSAKE GALLERY ✦</div>
+                <div class="qr-frame-md qr-keepsake-frame">
+                    <img id="modal-qr-img" src="/api/gallery-qr.svg" alt="Zenfolio Gallery QR">
+                </div>
+                <div class="qr-url-box" id="modal-qr-url">https://www.zenfolio.com/telis/p143105713</div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-md btn-secondary" onclick="closeQrModal()">Close (Esc)</button>
+                <button class="btn btn-md btn-primary" onclick="copyPublicGalleryUrl()">📋 Copy Gallery URL</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Guest Pose-Picker Lightbox Modal -->
+    <div class="lightbox-overlay hidden" id="lightbox-modal">
+        <div class="lightbox-header">
+            <div class="lightbox-title-group">
+                <span class="job-badge" id="lb-job-badge">#0000</span>
+                <span class="orient-badge" id="lb-orient-badge">3:2</span>
+                <span class="waiting-badge hidden" id="lb-waiting-badge">1 of 3</span>
+                <span class="lb-label-text" id="lb-label-text"></span>
+            </div>
+            <button class="btn btn-md btn-secondary" onclick="closeLightbox()">✕ Close (Esc / Space)</button>
+        </div>
+        <div class="lightbox-stage">
+            <button class="lb-nav-btn hidden" id="lb-prev-btn" onclick="stepPendingSelection(-1)" title="Previous (Left Arrow)">◀</button>
+            <img id="lb-preview-img" class="lightbox-img" alt="Pose Lightbox Preview">
+            <button class="lb-nav-btn hidden" id="lb-next-btn" onclick="stepPendingSelection(1)" title="Next (Right Arrow)">▶</button>
+        </div>
+        <div class="lightbox-footer" id="lb-footer-pending">
+            <button class="btn-copy lb-copy-btn" onclick="confirmSelectedKeeper(1)"><span class="copy-num">1</span><span class="copy-word">PRINT</span></button>
+            <button class="btn-copy lb-copy-btn" onclick="confirmSelectedKeeper(2)"><span class="copy-num">2</span><span class="copy-word">PRINTS</span></button>
+            <button class="btn-copy lb-copy-btn" onclick="confirmSelectedKeeper(3)"><span class="copy-num">3</span><span class="copy-word">PRINTS</span></button>
+            <button class="btn-copy lb-copy-btn" onclick="confirmSelectedKeeper(4)"><span class="copy-num">4</span><span class="copy-word">PRINTS</span></button>
+            <button class="btn-copy lb-copy-btn" onclick="confirmSelectedKeeper(5)"><span class="copy-num">5</span><span class="copy-word">PRINTS</span></button>
+            <button class="btn-copy lb-copy-btn" onclick="confirmSelectedKeeper(6)"><span class="copy-num">6</span><span class="copy-word">PRINTS</span></button>
+            <button class="btn btn-lg btn-digital" onclick="confirmSelectedKeeper(0)">☁ Digital Only</button>
+        </div>
     </div>
 
     <!-- Consumables Quick-Adjust Modal -->
@@ -215,6 +314,6 @@
 
     <div class="toast-container" id="toast-container"></div>
 
-    <script src="/static/js/app.js?v=3.1"></script>
+    <script src="/static/js/app.js?v=3.2"></script>
 </body>
 </html>

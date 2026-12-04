@@ -1,5 +1,5 @@
 {
-  "event_name": "Holiday Party Print Booth 2026",
+  "event_name": "Plaid Holiday Party 12.04.2026",
   "printer": {
     "printer_name": "Canon SELPHY CP1500",
     "dry_run": false,
@@ -18,11 +18,17 @@
     "overlay_portrait_path": "assets/overlay_portrait.png"
   },
   "overlay_branding": {
-    "title": "HOLIDAY PARTY 2026",
-    "subtitle": "",
-    "logo_path": "assets/logo.png",
-    "text_color": "#FFF8E7",
-    "accent_color": "#D4AF37",
+    "title": "Plaid Holiday Party",
+    "subtitle": "12.04.2026",
+    "logo_path": "assets/print_assets/Logo-1-BW.png",
+    "logo_portrait_path": "assets/print_assets/Logo-2-BW.png",
+    "logo_tint": "#FFFFFF",
+    "text_color": "#FFFFFF",
+    "subtitle_color": "#10D1B7",
+    "accent_color": "#2097D0",
+    "secondary_accent_color": "#CCCCFF",
+    "scrim_color": "#00172E",
+    "panel_color": "#02294B",
     "bottom_scrim": true,
     "border_frame": true
   },
@@ -31,6 +37,7 @@
     "username": "your_zenfolio_username",
     "password": "your_zenfolio_password",
     "gallery_url": "https://www.zenfolio.com/telis/e/p143105713",
+    "public_gallery_url": "",
     "gallery_id": 143105713,
     "upload_variant": "framed"
   },

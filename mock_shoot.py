@@ -1,6 +1,6 @@
 """
 Mock Shoot Simulator for Party Print Booth
-Generates realistic 3:2 landscape (and optional 2:3 portrait) sample JPEGs
+Generates realistic 3:2 landscape, 2:3 portrait, or 16:9 / 4:5 roaming sample JPEGs
 with Pillow and POSTs them as multipart uploads to /api/ingest-keeper.
 """
 
@@ -22,15 +22,15 @@ if sys.platform == "win32":
 
 
 PALETTES = [
-    ((22, 34, 62), (212, 175, 55), (245, 240, 225)),
-    ((58, 22, 36), (235, 198, 120), (252, 246, 238)),
-    ((18, 52, 45), (225, 188, 102), (244, 249, 246)),
-    ((42, 30, 68), (240, 200, 110), (248, 245, 255)),
+    ((2, 41, 75), (16, 209, 183), (255, 255, 255)),
+    ((0, 23, 46), (32, 151, 208), (204, 204, 255)),
+    ((11, 123, 188), (16, 209, 183), (255, 255, 255)),
+    ((28, 38, 72), (204, 204, 255), (255, 255, 255)),
 ]
 
 
 def _load_font(size: int):
-    for candidate in ("arial.ttf", "segoeui.ttf", "DejaVuSans-Bold.ttf"):
+    for candidate in ("segoeui.ttf", "arial.ttf", "DejaVuSans-Bold.ttf"):
         try:
             return ImageFont.truetype(candidate, size)
         except OSError:
@@ -38,9 +38,17 @@ def _load_font(size: int):
     return ImageFont.load_default()
 
 
-def build_sample_jpeg(index: int, portrait: bool = False) -> Tuple[bytes, int, int]:
-    """Generate a high-resolution 3:2 or 2:3 JPEG in memory."""
-    width, height = (1600, 2400) if portrait else (2400, 1600)
+def build_sample_jpeg(
+    index: int, portrait: bool = False, roaming: bool = False
+) -> Tuple[bytes, int, int]:
+    """Generate a high-resolution sample JPEG (3:2 / 2:3 or 16:9 / 4:5 for roaming)."""
+    if roaming:
+        width, height = (1600, 2000) if portrait else (2560, 1440)
+        orient_label = "ROAMING 4:5" if portrait else "ROAMING 16:9"
+    else:
+        width, height = (1600, 2400) if portrait else (2400, 1600)
+        orient_label = "PORTRAIT 2:3" if portrait else "LANDSCAPE 3:2"
+
     bg_color, accent_color, text_color = PALETTES[(index - 1) % len(PALETTES)]
 
     img = Image.new("RGB", (width, height), bg_color)
@@ -65,8 +73,7 @@ def build_sample_jpeg(index: int, portrait: bool = False) -> Tuple[bytes, int, i
 
     font_lg = _load_font(96)
     font_sm = _load_font(48)
-    orient_label = "PORTRAIT 2:3" if portrait else "LANDSCAPE 3:2"
-    title = f"TEST KEEPER #{index:02d}"
+    title = f"{'CANDID' if roaming else 'TEST KEEPER'} #{index:02d}"
     subtitle = f"{orient_label}  |  {datetime.now().strftime('%H:%M:%S')}"
 
     draw.text((cx, int(height * 0.14)), title, fill=text_color, font=font_lg, anchor="mm")
@@ -81,7 +88,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Simulate Lightroom exports to Party Print Booth.")
     parser.add_argument("--url", default="http://localhost:8000", help="Base booth server URL")
     parser.add_argument("--count", type=int, default=1, help="Number of keepers to send")
-    parser.add_argument("--portrait", action="store_true", help="Send portrait (2:3) images")
+    parser.add_argument("--portrait", action="store_true", help="Send portrait images")
     parser.add_argument("--mixed", action="store_true", help="Alternate landscape and portrait images")
     parser.add_argument(
         "--group-burst",
@@ -93,7 +100,12 @@ def main() -> int:
     parser.add_argument(
         "--digital-only",
         action="store_true",
-        help="Send export_mode=digital_only (0 prints, direct Zenfolio upload)",
+        help="Send export_mode=digital_only (0 prints, framed, direct Zenfolio upload)",
+    )
+    parser.add_argument(
+        "--roaming",
+        action="store_true",
+        help="Send export_mode=roaming_clean (0 prints, unframed 16:9 / 4:5 candid upload)",
     )
     parser.add_argument("--label", default="", help="Optional group label")
     parser.add_argument("--confirm", type=int, choices=range(0, 7), default=None, help="Auto-confirm 0-6 copies")
@@ -102,17 +114,24 @@ def main() -> int:
 
     total_count = args.group_burst if args.group_burst > 0 else args.count
     is_burst = args.group_burst > 0
-    mixed_mode = args.mixed or is_burst
-    export_mode = "digital_only" if args.digital_only else "hud_review"
-    group_label = args.label or ("Group Burst" if is_burst else "")
+    mixed_mode = args.mixed or is_burst or args.roaming
+    if args.roaming:
+        export_mode = "roaming_clean"
+    elif args.digital_only:
+        export_mode = "digital_only"
+    else:
+        export_mode = "hud_review"
+
+    group_label = args.label or ("Roaming Candid" if args.roaming else ("Group Burst" if is_burst else ""))
 
     base_url = args.url.rstrip("/")
     ingest_url = f"{base_url}/api/ingest-keeper"
 
     for i in range(1, total_count + 1):
         is_portrait = args.portrait or (mixed_mode and i % 2 == 0)
-        jpeg_bytes, w, h = build_sample_jpeg(i, portrait=is_portrait)
-        filename = f"MOCK_{'PORT' if is_portrait else 'LAND'}_{i:03d}.jpg"
+        jpeg_bytes, w, h = build_sample_jpeg(i, portrait=is_portrait, roaming=args.roaming)
+        prefix = "ROAM" if args.roaming else "MOCK"
+        filename = f"{prefix}_{'PORT' if is_portrait else 'LAND'}_{i:03d}.jpg"
 
         data = {"export_mode": export_mode}
         if group_label:
@@ -129,10 +148,10 @@ def main() -> int:
             payload = resp.json()
             job_id = payload["job_id"]
             job_number = payload["job_number"]
-            mode_note = " [digital_only]" if export_mode == "digital_only" else ""
+            mode_note = f" [{export_mode}]" if export_mode != "hud_review" else ""
             print(f"[{i}/{total_count}] Ingested {filename} ({w}x{h}) -> Job #{job_number:04d} (id={job_id}){mode_note}")
 
-            if args.confirm is not None and export_mode != "digital_only":
+            if args.confirm is not None and export_mode == "hud_review":
                 c_resp = requests.post(
                     f"{base_url}/api/jobs/{job_id}/confirm",
                     json={"copies": args.confirm, "label": data.get("label")},

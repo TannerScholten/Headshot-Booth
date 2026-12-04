@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any, Dict, Optional
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "event_name": "Holiday Party Print Booth 2026",
+    "event_name": "Plaid Holiday Party 12.04.2026",
     "printer": {
         "printer_name": "Canon SELPHY CP1500",
         "dry_run": False,
@@ -28,11 +29,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "overlay_portrait_path": "assets/overlay_portrait.png",
     },
     "overlay_branding": {
-        "title": "HOLIDAY PARTY 2026",
-        "subtitle": "",
-        "logo_path": "assets/logo.png",
-        "text_color": "#FFF8E7",
-        "accent_color": "#D4AF37",
+        "title": "Plaid Holiday Party",
+        "subtitle": "12.04.2026",
+        "logo_path": "assets/print_assets/Logo-1-BW.png",
+        "logo_portrait_path": "assets/print_assets/Logo-2-BW.png",
+        "logo_tint": "#FFFFFF",
+        "text_color": "#FFFFFF",
+        "subtitle_color": "#10D1B7",
+        "accent_color": "#2097D0",
+        "secondary_accent_color": "#CCCCFF",
+        "scrim_color": "#00172E",
+        "panel_color": "#02294B",
         "bottom_scrim": True,
         "border_frame": True,
     },
@@ -41,6 +48,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "username": "your_zenfolio_username",
         "password": "your_zenfolio_password",
         "gallery_url": "https://www.zenfolio.com/telis/e/p143105713",
+        "public_gallery_url": "",
         "gallery_id": 143105713,
         "upload_variant": "framed",
     },
@@ -52,6 +60,20 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 VALID_UPLOAD_VARIANTS = ("framed", "original", "both")
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    return default
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -94,9 +116,17 @@ class Config:
             with open(source, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if not isinstance(loaded, dict):
+                print(
+                    f"[Config] Warning: {source} root must be a JSON object; using defaults.",
+                    file=sys.stderr,
+                )
                 return copy.deepcopy(DEFAULT_CONFIG)
             return _deep_merge(DEFAULT_CONFIG, loaded)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
+            print(
+                f"[Config] Warning: failed to load {source} ({exc}); using defaults.",
+                file=sys.stderr,
+            )
             return copy.deepcopy(DEFAULT_CONFIG)
 
     def reload(self) -> None:
@@ -164,26 +194,50 @@ class Config:
 
     @property
     def dry_run(self) -> bool:
-        return bool(self.printer_config.get("dry_run", DEFAULT_CONFIG["printer"]["dry_run"]))
+        return _as_bool(
+            self.printer_config.get("dry_run", DEFAULT_CONFIG["printer"]["dry_run"]),
+            bool(DEFAULT_CONFIG["printer"]["dry_run"]),
+        )
 
     @property
     def seconds_per_print(self) -> float:
         try:
-            return max(0.0, float(self.printer_config.get("seconds_per_print", DEFAULT_CONFIG["printer"]["seconds_per_print"])))
+            return max(
+                0.0,
+                float(
+                    self.printer_config.get(
+                        "seconds_per_print", DEFAULT_CONFIG["printer"]["seconds_per_print"]
+                    )
+                ),
+            )
         except (TypeError, ValueError):
             return float(DEFAULT_CONFIG["printer"]["seconds_per_print"])
 
     @property
     def tray_capacity(self) -> int:
         try:
-            return max(1, int(self.printer_config.get("tray_capacity", DEFAULT_CONFIG["printer"]["tray_capacity"])))
+            return max(
+                1,
+                int(
+                    self.printer_config.get(
+                        "tray_capacity", DEFAULT_CONFIG["printer"]["tray_capacity"]
+                    )
+                ),
+            )
         except (TypeError, ValueError):
             return int(DEFAULT_CONFIG["printer"]["tray_capacity"])
 
     @property
     def ribbon_capacity(self) -> int:
         try:
-            return max(1, int(self.printer_config.get("ribbon_capacity", DEFAULT_CONFIG["printer"]["ribbon_capacity"])))
+            return max(
+                1,
+                int(
+                    self.printer_config.get(
+                        "ribbon_capacity", DEFAULT_CONFIG["printer"]["ribbon_capacity"]
+                    )
+                ),
+            )
         except (TypeError, ValueError):
             return int(DEFAULT_CONFIG["printer"]["ribbon_capacity"])
 
@@ -197,28 +251,49 @@ class Config:
     @property
     def output_width(self) -> int:
         try:
-            return max(1, int(self.compositor_config.get("output_width", DEFAULT_CONFIG["compositor"]["output_width"])))
+            return max(
+                1,
+                int(
+                    self.compositor_config.get(
+                        "output_width", DEFAULT_CONFIG["compositor"]["output_width"]
+                    )
+                ),
+            )
         except (TypeError, ValueError):
             return int(DEFAULT_CONFIG["compositor"]["output_width"])
 
     @property
     def output_height(self) -> int:
         try:
-            return max(1, int(self.compositor_config.get("output_height", DEFAULT_CONFIG["compositor"]["output_height"])))
+            return max(
+                1,
+                int(
+                    self.compositor_config.get(
+                        "output_height", DEFAULT_CONFIG["compositor"]["output_height"]
+                    )
+                ),
+            )
         except (TypeError, ValueError):
             return int(DEFAULT_CONFIG["compositor"]["output_height"])
 
     @property
     def dpi(self) -> int:
         try:
-            return max(72, int(self.compositor_config.get("dpi", DEFAULT_CONFIG["compositor"]["dpi"])))
+            return max(
+                72,
+                int(self.compositor_config.get("dpi", DEFAULT_CONFIG["compositor"]["dpi"])),
+            )
         except (TypeError, ValueError):
             return int(DEFAULT_CONFIG["compositor"]["dpi"])
 
     @property
     def jpeg_quality(self) -> int:
         try:
-            val = int(self.compositor_config.get("jpeg_quality", DEFAULT_CONFIG["compositor"]["jpeg_quality"]))
+            val = int(
+                self.compositor_config.get(
+                    "jpeg_quality", DEFAULT_CONFIG["compositor"]["jpeg_quality"]
+                )
+            )
             return max(1, min(100, val))
         except (TypeError, ValueError):
             return int(DEFAULT_CONFIG["compositor"]["jpeg_quality"])
@@ -226,7 +301,12 @@ class Config:
     @property
     def bleed_shrink_percent(self) -> float:
         try:
-            val = float(self.compositor_config.get("bleed_shrink_percent", DEFAULT_CONFIG["compositor"]["bleed_shrink_percent"]))
+            val = float(
+                self.compositor_config.get(
+                    "bleed_shrink_percent",
+                    DEFAULT_CONFIG["compositor"]["bleed_shrink_percent"],
+                )
+            )
             return max(0.0, min(3.0, val))
         except (TypeError, ValueError):
             return float(DEFAULT_CONFIG["compositor"]["bleed_shrink_percent"])
@@ -256,7 +336,10 @@ class Config:
 
     @property
     def overlay_portrait_path(self) -> Path:
-        raw = self.compositor_config.get("overlay_portrait_path") or DEFAULT_CONFIG["compositor"]["overlay_portrait_path"]
+        raw = (
+            self.compositor_config.get("overlay_portrait_path")
+            or DEFAULT_CONFIG["compositor"]["overlay_portrait_path"]
+        )
         return self._resolve_path(raw)
 
     # --- Zenfolio Section ---
@@ -268,11 +351,18 @@ class Config:
 
     @property
     def zenfolio_enabled_default(self) -> bool:
-        return bool(self.zenfolio_config.get("enabled", DEFAULT_CONFIG["zenfolio"]["enabled"]))
+        return _as_bool(
+            self.zenfolio_config.get("enabled", DEFAULT_CONFIG["zenfolio"]["enabled"]),
+            bool(DEFAULT_CONFIG["zenfolio"]["enabled"]),
+        )
 
     @property
     def zenfolio_gallery_url(self) -> str:
         return str(self.zenfolio_config.get("gallery_url") or "")
+
+    @property
+    def zenfolio_public_gallery_url(self) -> str:
+        return str(self.zenfolio_config.get("public_gallery_url") or "").strip()
 
     @property
     def zenfolio_gallery_id(self) -> Optional[int]:

@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -26,6 +26,8 @@ from src import db  # noqa: E402
 from src.compositor import get_overlay_status, process_keeper_bytes  # noqa: E402
 from src.config import PROJECT_ROOT, config  # noqa: E402
 from src.print_worker import print_worker  # noqa: E402
+from src.qr_svg import render_qr_svg  # noqa: E402
+from src.zenfolio_client import zenfolio_client  # noqa: E402
 from src.zenfolio_worker import zenfolio_worker  # noqa: E402
 
 logger = logging.getLogger("party_booth.app")
@@ -34,6 +36,45 @@ logger = logging.getLogger("party_booth.app")
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+def get_system_power_status() -> Dict[str, Any]:
+    """Query Windows AC / battery status so the HUD alerts if laptop is unplugged."""
+    if sys.platform != "win32":
+        return {"ac_online": True, "on_battery": False, "has_battery": False, "battery_percent": None}
+    try:
+        sps = _SYSTEM_POWER_STATUS()
+        ok = ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps))
+        if not ok:
+            return {"ac_online": None, "on_battery": False, "has_battery": None, "battery_percent": None}
+        no_battery = bool(sps.BatteryFlag & 128) or sps.BatteryFlag == 255
+        ac_online: Optional[bool] = None
+        if sps.ACLineStatus == 1:
+            ac_online = True
+        elif sps.ACLineStatus == 0:
+            ac_online = False
+        pct: Optional[int] = None if sps.BatteryLifePercent > 100 else int(sps.BatteryLifePercent)
+        on_battery = bool((not no_battery) and (ac_online is False))
+        return {
+            "ac_online": ac_online,
+            "on_battery": on_battery,
+            "has_battery": not no_battery,
+            "battery_percent": pct,
+        }
+    except Exception as exc:
+        logger.debug("GetSystemPowerStatus failed: %s", exc)
+        return {"ac_online": None, "on_battery": False, "has_battery": None, "battery_percent": None}
 
 
 def set_windows_power_stay_awake(enable: bool = True) -> None:
@@ -153,11 +194,13 @@ def _build_hud_state() -> Dict[str, Any]:
 
     zf_summary = zenfolio_worker.get_status()
     overlays = get_overlay_status(config)
+    power = get_system_power_status()
 
     return {
         "event_name": config.event_name,
         "booth_state": booth_state,
         "printer": printer_info,
+        "power": power,
         "overlays": overlays,
         "remaining_copies": remaining_copies,
         "queue_eta_seconds": queue_eta_seconds,
@@ -193,6 +236,24 @@ async def api_state():
     return await run_in_threadpool(_build_hud_state)
 
 
+@app.get("/api/gallery-qr.svg")
+async def api_gallery_qr_svg():
+    zf_status = await run_in_threadpool(zenfolio_worker.get_status)
+    public_url = zenfolio_client.derive_public_gallery_url(
+        config.zenfolio_gallery_url,
+        zf_status.get("gallery_url") or "",
+        config.zenfolio_public_gallery_url,
+    )
+    if not public_url:
+        public_url = "https://www.zenfolio.com/telis/p143105713"
+    svg_text = render_qr_svg(public_url)
+    return Response(
+        content=svg_text,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 # --- Lightroom Keeper Ingest & Preview ---
 
 @app.post("/api/ingest-keeper")
@@ -206,7 +267,11 @@ async def api_ingest_keeper(
         raise HTTPException(status_code=400, detail="Uploaded JPEG file is empty.")
 
     original_filename = file.filename or "keeper.jpg"
-    auto_digital = (export_mode or "hud_review").strip().lower() == "digital_only"
+    mode = (export_mode or "hud_review").strip().lower()
+    if mode not in ("hud_review", "digital_only", "roaming_clean"):
+        mode = "hud_review"
+    is_roaming = mode == "roaming_clean"
+    auto_digital = mode in ("digital_only", "roaming_clean")
 
     def _process_and_insert() -> Dict[str, Any]:
         job_number = db.allocate_next_job_number()
@@ -215,6 +280,7 @@ async def api_ingest_keeper(
             original_filename=original_filename,
             job_number=job_number,
             cfg=config,
+            skip_framing=is_roaming,
         )
         return db.create_print_job(
             job_number=result.job_number,
@@ -224,6 +290,8 @@ async def api_ingest_keeper(
             orientation=result.orientation,
             label=(label or "").strip(),
             auto_confirm_digital=auto_digital,
+            job_mode="roaming" if is_roaming else "booth",
+            upload_variant_override="original" if is_roaming else None,
         )
 
     try:
@@ -240,7 +308,7 @@ async def api_ingest_keeper(
         "job_number": job["job_number"],
         "filename": job["filename"],
         "orientation": job["orientation"],
-        "export_mode": "digital_only" if auto_digital else "hud_review",
+        "export_mode": mode,
         "job": job,
     }
 

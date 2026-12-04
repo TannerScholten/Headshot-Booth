@@ -111,8 +111,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         gallery_id=gallery_id,
     )
 
+    public_url_preview = ZenfolioClient.derive_public_gallery_url(
+        configured_url=gallery_url,
+        configured_public_url=str(zf_cfg.get("public_gallery_url", "") or ""),
+    )
+
     print("=== Party Print Booth: Zenfolio API 1.8 Diagnostic ===")
     print(f"Configured URL : {gallery_url or '(none)'}")
+    print(f"Public QR URL  : {public_url_preview or '(none)'}")
     print(f"Configured ID  : {gallery_id or '(auto-detect from URL)'}")
 
     if not client.is_configured():
@@ -127,11 +133,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"[OK] Authenticated via AuthenticatePlain (token length={len(token)})")
 
         target = client.resolve_target_gallery(force_refresh=True)
+        resolved_public_url = ZenfolioClient.derive_public_gallery_url(
+            configured_url=gallery_url,
+            resolved_page_url=target.page_url,
+            configured_public_url=str(zf_cfg.get("public_gallery_url", "") or ""),
+        )
         print("[OK] Target gallery resolved via LoadPhotoSet(level='Full', includePhotos=False):")
         print(f"     Gallery ID   : {target.gallery_id}")
         print(f"     Title        : {target.title}")
         print(f"     Type         : {target.gallery_type}")
         print(f"     Page URL     : {target.page_url}")
+        print(f"     Public QR URL: {resolved_public_url}")
         print(f"     Photo Count  : {target.photo_count}")
         print(f"     Upload URL   : {_mask_upload_url(target.upload_url)} (present)")
 
