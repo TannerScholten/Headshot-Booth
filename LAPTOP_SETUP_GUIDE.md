@@ -14,14 +14,15 @@
    - Open **Windows Settings -> Bluetooth & devices -> Printers & scanners -> Canon SELPHY CP1500 -> Printing preferences**.
    - Set **Paper Size** = **Postcard (4x6" / 100x148 mm)** and **Borderless** = **On**. Click **Apply** and **OK**.
 6. **Pre-Event Terminal Checks**:
-   - Edit `config.json`: enter Zenfolio `username` / `password`, verify `public_gallery_url: "https://www.tannereli.com/p143105713"`, `upload_filename_prefix: "Plaid_Holiday_Party"`, `bleed_shrink_percent: 0.0`, `upload_variant: "framed"`, and set `"dry_run": false`.
+   - Store your Zenfolio credentials safely in `.env` (`ZENFOLIO_USERNAME=...` and `ZENFOLIO_PASSWORD=...` in the repo root or home directory — gitignored!) or in `config.json`.
+   - Verify `config.json` has `gallery_url: "https://www.tannereli.com/plaid26"`, `public_gallery_url: "https://www.tannereli.com/plaid26"`, `gallery_id: 143105713`, `upload_filename_prefix: "Plaid_Holiday_Party"`, `bleed_shrink_percent: 0.0`, `upload_variant: "framed"`, and `"dry_run": false`.
    - Verify printer metrics report **`[BORDERLESS OK]`**:
      ```bat
      %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe list_printers.py
      ```
-   - Verify Zenfolio gallery `p143105713` authentication & upload:
+   - Verify Zenfolio vanity URL `https://www.tannereli.com/plaid26` (`143105713`), authentication, and live upload (with automatic test photo cleanup):
      ```bat
-     %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe test_zenfolio.py --upload-test
+     %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe test_zenfolio.py --upload-test --cleanup
      ```
 
 ---
@@ -87,7 +88,7 @@ Save two Custom Shooting Modes so switching between Booth and Roaming is **1 cli
    - **`X` / `Delete`**: Skip / Discard current waiting keeper
    - **`ArrowLeft` / `ArrowRight`**: Cycle waiting burst poses
    - **`Space`**: Open / close fullscreen **Guest Pose-Picker Lightbox**
-   - **`Q`**: Open / close **Guest Gallery QR Modal** (`https://www.tannereli.com/p143105713`)
+   - **`Q`**: Open / close **Guest Gallery QR Modal** (`https://www.tannereli.com/plaid26`)
    - **`R`**: Open fullscreen **Roaming Standby Sign** (live Guest Gallery QR **ON by default** + SELPHY countdown; `Esc` exits, or click **Hide Gallery QR**)
 5. **Media Alerts**: When **RELOAD PAPER TRAY** (`18`) or **SWAP INK RIBBON** (`54`) flashes, wait for any active card to finish ejecting, swap the RP-108 tray/ribbon, and click the 1-click reload/swap button to auto-resume.
 6. **Wi-Fi Drops**: Keep shooting and printing—Zenfolio shows **"Saved locally — auto-syncs when online"** and drains the queue automatically when Wi-Fi returns.
@@ -98,7 +99,7 @@ Save two Custom Shooting Modes so switching between Booth and Roaming is **1 cli
 
 ### Leaving the Booth to Roam
 1. Confirm/print the last booth group on the HUD so nothing is left waiting.
-2. Press **`R`** on the HUD to put up the **Roaming Standby Sign** with the live Guest Gallery QR code (`https://www.tannereli.com/p143105713`).
+2. Press **`R`** on the HUD to put up the **Roaming Standby Sign** with the live Guest Gallery QR code (`https://www.tannereli.com/plaid26`).
 3. Turn the Canon EOS R5 Mark II **OFF**.
 4. Unplug the **USB-C tether cable** from the camera.
 5. Turn the mode dial from **`C1`** to **`C2`** (Floor Roaming) and turn on-camera bounce flash on.

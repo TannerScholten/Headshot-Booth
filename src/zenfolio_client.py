@@ -116,6 +116,7 @@ class ZenfolioClient:
         self._meta_lock = threading.Lock()
         self._rpc_id: int = 0
         self.token: Optional[str] = None
+        self._owner_login_name: Optional[str] = None
         self._target: Optional[GalleryTarget] = None
 
     def close(self) -> None:
@@ -140,16 +141,20 @@ class ZenfolioClient:
 
     def _get_credentials(self) -> Tuple[str, str]:
         zf_cfg = config.zenfolio_config
-        username = (
-            self._username_override
-            if self._username_override is not None
-            else str(zf_cfg.get("username", "") or "")
-        ).strip()
-        password = (
-            self._password_override
-            if self._password_override is not None
-            else str(zf_cfg.get("password", "") or "")
-        ).strip()
+        if self._username_override is not None:
+            username = str(self._username_override or "").strip()
+        elif hasattr(config, "zenfolio_username"):
+            username = str(config.zenfolio_username or "").strip()
+        else:
+            username = str(zf_cfg.get("username", "") or "").strip()
+
+        if self._password_override is not None:
+            password = str(self._password_override or "").strip()
+        elif hasattr(config, "zenfolio_password"):
+            password = str(config.zenfolio_password or "").strip()
+        else:
+            password = str(zf_cfg.get("password", "") or "").strip()
+
         return username, password
 
     def _get_gallery_settings(self) -> Tuple[Optional[int], str]:
@@ -409,6 +414,11 @@ class ZenfolioClient:
                     f"Zenfolio HTTP transport error during {method}: {exc}"
                 ) from exc
 
+            if resp is None:
+                raise ZenfolioTransientError(
+                    f"Zenfolio HTTP transport returned no response for {method}"
+                )
+
             if 300 <= resp.status_code < 400:
                 location = resp.headers.get("Location", "") if hasattr(resp, "headers") else ""
                 raise ZenfolioTransientError(
@@ -429,6 +439,7 @@ class ZenfolioClient:
                         method,
                     )
                     self.token = None
+                    self._owner_login_name = None
                     self._set_cached_target(None)
                     self.authenticate()
                     return self._call(
@@ -482,6 +493,7 @@ class ZenfolioClient:
                             method,
                         )
                         self.token = None
+                        self._owner_login_name = None
                         self._set_cached_target(None)
                         self.authenticate()
                         return self._call(
@@ -519,6 +531,7 @@ class ZenfolioClient:
 
             # Clear stale token so AuthenticatePlain never sends an expired header
             self.token = None
+            self._owner_login_name = None
             token = self._call(
                 "AuthenticatePlain",
                 [username, password],
@@ -587,13 +600,40 @@ class ZenfolioClient:
         for child in node.get("Elements") or []:
             yield from cls._walk_group_elements(child)
 
+    def _resolve_owner_login_name(self, fallback_username: str) -> str:
+        """
+        Resolve the authenticated owner's Zenfolio LoginName (e.g. 'telis') via
+        LoadPrivateProfile so custom-domain vanity URLs (like tannereli.com/plaid26)
+        resolve cleanly even when authenticating with an email address.
+        """
+        with self._lock:
+            if self._owner_login_name:
+                return self._owner_login_name
+            try:
+                profile = self._call("LoadPrivateProfile", [])
+                if isinstance(profile, dict):
+                    login_name = str(profile.get("LoginName") or "").strip()
+                    if login_name:
+                        self._owner_login_name = login_name
+                        return login_name
+            except ZenfolioError as exc:
+                logger.debug(
+                    "LoadPrivateProfile unavailable while resolving owner loginName: %s",
+                    exc,
+                )
+            return fallback_username
+
     def _resolve_vanity_gallery_id(self, gallery_url: str, username: str) -> int:
         """
         Resolve a vanity gallery URL that lacks /p(\\d+):
-        1. Try ResolveResult([loginName, relativePath])
-        2. Fallback to LoadGroupHierarchy([loginName, "Level1"]) PageUrl match
+        1. Resolve owner LoginName via LoadPrivateProfile (supports email login + custom domain)
+        2. Try ResolveResult([loginName, relativePath])
+        3. Fallback to LoadGroupHierarchy([loginName, "Level1"]) PageUrl match
         """
-        login_name, rel_paths = self._derive_login_and_relative_paths(gallery_url, username)
+        effective_login = self._resolve_owner_login_name(username)
+        login_name, rel_paths = self._derive_login_and_relative_paths(
+            gallery_url, effective_login
+        )
 
         # 1. Try API 1.8 ResolveResult
         for rel_path in rel_paths:
@@ -759,6 +799,11 @@ class ZenfolioClient:
                         f"HTTP transport error uploading {safe_filename}: {exc}"
                     ) from exc
 
+                if resp is None:
+                    raise ZenfolioTransientError(
+                        f"Zenfolio HTTP transport returned no response uploading {safe_filename}"
+                    )
+
                 if resp.status_code in (200, 201):
                     return self.parse_upload_photo_id(resp.text)
 
@@ -783,6 +828,7 @@ class ZenfolioClient:
                             safe_filename,
                         )
                         self.token = None
+                        self._owner_login_name = None
                         self._set_cached_target(None)
                         self.authenticate()
                         fresh_target = self.resolve_target_gallery(force_refresh=True)
@@ -811,6 +857,12 @@ class ZenfolioClient:
                 )
 
         raise ZenfolioTransientError(f"Upload failed unexpectedly for {safe_filename}")
+
+    def delete_photo(self, photo_id: int) -> None:
+        """Delete a Zenfolio photo by numeric Photo ID (used for diagnostic test cleanup)."""
+        with self._lock:
+            self.ensure_authenticated()
+            self._call("DeletePhoto", [int(photo_id)])
 
 
 # Global singleton client

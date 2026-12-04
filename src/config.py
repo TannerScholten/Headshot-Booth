@@ -48,8 +48,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enabled": True,
         "username": "your_zenfolio_username",
         "password": "your_zenfolio_password",
-        "gallery_url": "https://www.zenfolio.com/telis/e/p143105713",
-        "public_gallery_url": "https://www.tannereli.com/p143105713",
+        "gallery_url": "https://www.tannereli.com/plaid26",
+        "public_gallery_url": "https://www.tannereli.com/plaid26",
         "upload_filename_prefix": "Plaid_Holiday_Party",
         "gallery_id": 143105713,
         "upload_variant": "framed",
@@ -62,6 +62,58 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 VALID_UPLOAD_VARIANTS = ("framed", "original", "both")
+
+_PLACEHOLDER_CREDENTIAL_VALUES = frozenset(
+    {
+        "",
+        "your_zenfolio_username",
+        "your_zenfolio_username_or_email",
+        "your_zenfolio_password",
+        "changeme",
+        "none",
+        "null",
+    }
+)
+
+
+def _is_usable_credential(value: Any) -> bool:
+    """Returns True if value is non-empty and not a known placeholder string."""
+    if value is None:
+        return False
+    return str(value).strip().lower() not in _PLACEHOLDER_CREDENTIAL_VALUES
+
+
+def _read_dotenv_file(path: Path) -> Dict[str, str]:
+    """Silently parses KEY=VALUE pairs from a UTF-8 .env file (strips UTF-8 BOM if present).
+
+    Supports optional leading `export `, skips blank/# comment lines, strips matching
+    surrounding single or double quotes, and never prints or logs secret values.
+    """
+    result: Dict[str, str] = {}
+    try:
+        if not path.is_file():
+            return result
+        # utf-8-sig transparently strips UTF-8 BOM (\ufeff) written by PowerShell Set-Content/Out-File
+        with open(path, "r", encoding="utf-8-sig") as f:
+            for raw_line in f:
+                line = raw_line.strip().lstrip("\ufeff")
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export ") or line.startswith("export\t"):
+                    line = line[6:].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip().lstrip("\ufeff")
+                if not key:
+                    continue
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                result[key] = val
+    except OSError:
+        return {}
+    return result
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -350,6 +402,40 @@ class Config:
     def zenfolio_config(self) -> Dict[str, Any]:
         val = self.data.get("zenfolio")
         return val if isinstance(val, dict) else {}
+
+    def _resolve_zenfolio_credential(self, env_key: str, config_key: str) -> str:
+        """Resolves a Zenfolio credential safely in priority order:
+        1. Process environment variable (ZENFOLIO_USERNAME / ZENFOLIO_PASSWORD)
+        2. PROJECT_ROOT / '.env' (UTF-8 / UTF-8-BOM safe)
+        3. Path.home() / '.env' (UTF-8 / UTF-8-BOM safe)
+        4. config.json zenfolio.{username|password}
+        """
+        env_val = os.environ.get(env_key)
+        if _is_usable_credential(env_val):
+            return str(env_val).strip()
+
+        dotenv_candidates = [PROJECT_ROOT / ".env"]
+        try:
+            home_env = Path.home() / ".env"
+            if home_env != dotenv_candidates[0]:
+                dotenv_candidates.append(home_env)
+        except Exception:
+            pass
+
+        for dotenv_path in dotenv_candidates:
+            file_val = _read_dotenv_file(dotenv_path).get(env_key)
+            if _is_usable_credential(file_val):
+                return str(file_val).strip()
+
+        return str(self.zenfolio_config.get(config_key) or "").strip()
+
+    @property
+    def zenfolio_username(self) -> str:
+        return self._resolve_zenfolio_credential("ZENFOLIO_USERNAME", "username")
+
+    @property
+    def zenfolio_password(self) -> str:
+        return self._resolve_zenfolio_credential("ZENFOLIO_PASSWORD", "password")
 
     @property
     def zenfolio_enabled_default(self) -> bool:

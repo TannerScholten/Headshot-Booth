@@ -14,7 +14,7 @@ All same-day uploads pass through `src/compositor.py` with the active 300 DPI ke
 
 ## Roaming Standby Sign & Live Guest Gallery QR
 - Press **`R`** (or click **🚶 Roaming**) on the HUD when stepping away from the booth to shoot floor candids to memory cards.
-- Displays the Plaid Standby Sign with live SELPHY print countdown and the offline-generated **Guest Gallery QR code** (`/api/gallery-qr.svg` -> `https://www.tannereli.com/p143105713`, **ON by default** with an operator **Hide Gallery QR** toggle).
+- Displays the Plaid Standby Sign with live SELPHY print countdown and the offline-generated **Guest Gallery QR code** (`/api/gallery-qr.svg` -> `https://www.tannereli.com/plaid26`, **ON by default** with an operator **Hide Gallery QR** toggle).
 - Press **`Q`** (or click **📱 QR (Q)**) anytime on the HUD to pop up the Guest Gallery QR modal + Copy URL button.
 
 ## Client Custom Overlay Drop-In (10 Seconds)
@@ -27,7 +27,7 @@ Client-editable starter templates and specs live in `client_proofs/template_kit/
 
 ## Quick Start
 1. Run `setup_laptop.bat` (creates `%LOCALAPPDATA%\PartyPrintBooth\.venv`, installs `requirements.txt`, copies `config.example.json` to `config.json`, checks printers).
-2. Edit `config.json` with your Zenfolio credentials and `"dry_run": false` for live printing.
+2. Provide your Zenfolio credentials via `.env` (`ZENFOLIO_USERNAME` / `ZENFOLIO_PASSWORD`, gitignored) or `config.json`, and set `"dry_run": false` for live printing.
 3. Run `list_printers.py` to confirm **`[BORDERLESS OK]`** on Canon SELPHY CP1500.
-4. Run `test_zenfolio.py --upload-test` to verify gallery `p143105713` and `https://www.tannereli.com/p143105713`.
+4. Run `test_zenfolio.py --upload-test --cleanup` to verify vanity URL `https://www.tannereli.com/plaid26` (`143105713`) and clean up the test photo automatically.
 5. Double-click `run_booth.bat` (auto-restarts on unexpected exit, keeps Windows display/USB awake, monitors AC power).

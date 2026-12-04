@@ -129,7 +129,8 @@ class IsolatedBoothTestCase(unittest.TestCase):
                 "enabled": True,
                 "username": "your_zenfolio_username",
                 "password": "your_zenfolio_password",
-                "gallery_url": "https://www.zenfolio.com/telis/e/p143105713",
+                "gallery_url": "https://www.tannereli.com/plaid26",
+                "public_gallery_url": "https://www.tannereli.com/plaid26",
                 "gallery_id": 143105713,
                 "upload_variant": "framed",
             },
@@ -140,6 +141,16 @@ class IsolatedBoothTestCase(unittest.TestCase):
             },
         }
         self.cfg_path.write_text(json.dumps(self.test_cfg_data, indent=2), encoding="utf-8")
+
+        # Isolate unit tests from any real .env or ZENFOLIO_* env vars on the host laptop
+        self._env_patcher = patch.dict(
+            os.environ,
+            {"ZENFOLIO_USERNAME": "", "ZENFOLIO_PASSWORD": ""},
+            clear=False,
+        )
+        self._dotenv_patcher = patch("src.config._read_dotenv_file", return_value={})
+        self._env_patcher.start()
+        self._dotenv_patcher.start()
 
         self._saved_global_data = json.loads(json.dumps(global_config.data))
         self._saved_global_file = global_config.config_file
@@ -153,6 +164,8 @@ class IsolatedBoothTestCase(unittest.TestCase):
         app_module.zenfolio_worker.stop(timeout=2.0)
         global_config.config_file = self._saved_global_file
         global_config.data = self._saved_global_data
+        self._dotenv_patcher.stop()
+        self._env_patcher.stop()
         self._tmp.cleanup()
 
 
@@ -185,10 +198,17 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
             self.assertIn(pkg, reqs)
         self.assertNotIn("playwright", reqs)
 
+        gitignore_lines = {
+            ln.strip()
+            for ln in (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        }
+        self.assertIn(".env", gitignore_lines)
+        self.assertIn("config.json", gitignore_lines)
+
         ex = json.loads((PROJECT_ROOT / "config.example.json").read_text(encoding="utf-8"))
         self.assertEqual(ex["event_name"], "Plaid Holiday Party 12.04.2026")
-        self.assertEqual(ex["zenfolio"]["gallery_url"], "https://www.zenfolio.com/telis/e/p143105713")
-        self.assertEqual(ex["zenfolio"]["public_gallery_url"], "https://www.tannereli.com/p143105713")
+        self.assertEqual(ex["zenfolio"]["gallery_url"], "https://www.tannereli.com/plaid26")
+        self.assertEqual(ex["zenfolio"]["public_gallery_url"], "https://www.tannereli.com/plaid26")
         self.assertEqual(ex["zenfolio"]["upload_filename_prefix"], "Plaid_Holiday_Party")
         self.assertEqual(ex["zenfolio"]["gallery_id"], 143105713)
         self.assertEqual(ex["overlay_branding"]["title"], "Plaid Holiday Party")
@@ -267,6 +287,96 @@ class TestConfigModule(unittest.TestCase):
             self.assertEqual(cfg.ribbon_capacity, 54)
             self.assertEqual(cfg.bleed_shrink_percent, 0.0)
             self.assertEqual(cfg.zenfolio_gallery_id, 143105713)
+            self.assertEqual(cfg.zenfolio_gallery_url, "https://www.tannereli.com/plaid26")
+            self.assertEqual(cfg.zenfolio_public_gallery_url, "https://www.tannereli.com/plaid26")
+
+    def test_dotenv_credential_priority_bom_and_placeholder_filtering(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ppb_dotenv_") as tmp:
+            tmp_root = Path(tmp) / "fake_repo"
+            tmp_home = Path(tmp) / "fake_home"
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            tmp_home.mkdir(parents=True, exist_ok=True)
+
+            cfg_file = tmp_root / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "zenfolio": {
+                            "username": "your_zenfolio_username",
+                            "password": "your_zenfolio_password",
+                            "gallery_url": "https://www.tannereli.com/plaid26",
+                            "public_gallery_url": "https://www.tannereli.com/plaid26",
+                            "gallery_id": 143105713,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch("src.config.PROJECT_ROOT", tmp_root),
+                patch("src.config.Path.home", return_value=tmp_home),
+                patch.dict(
+                    os.environ,
+                    {"ZENFOLIO_USERNAME": "", "ZENFOLIO_PASSWORD": ""},
+                    clear=False,
+                ),
+            ):
+                cfg = Config(cfg_file)
+                # 1. No .env & empty env vars -> falls back to config.json placeholders (not configured)
+                self.assertEqual(cfg.zenfolio_username, "your_zenfolio_username")
+                self.assertEqual(cfg.zenfolio_password, "your_zenfolio_password")
+
+                with patch("src.zenfolio_client.config", cfg):
+                    zf = ZenfolioClient()
+                    self.assertFalse(zf.is_configured())
+
+                # 2. Home ~/.env written with PowerShell UTF-8 BOM (\ufeff), export, comments & quotes
+                (tmp_home / ".env").write_bytes(
+                    (
+                        "\ufeff# PowerShell UTF-8 BOM .env\r\n"
+                        'export ZENFOLIO_USERNAME="home_login@example.com"\r\n'
+                        "ZENFOLIO_PASSWORD='home_pw_#with=chars'\r\n"
+                    ).encode("utf-8")
+                )
+                self.assertEqual(cfg.zenfolio_username, "home_login@example.com")
+                self.assertEqual(cfg.zenfolio_password, "home_pw_#with=chars")
+
+                # 3. Repo PROJECT_ROOT/.env overrides ~/.env (while placeholders in repo .env fall through!)
+                (tmp_root / ".env").write_bytes(
+                    (
+                        "\ufeffZENFOLIO_USERNAME=your_zenfolio_username_or_email\n"
+                        'ZENFOLIO_PASSWORD="repo_dotenv_password"\n'
+                    ).encode("utf-8")
+                )
+                # Placeholder username in repo .env must be ignored -> falls through to ~/.env!
+                self.assertEqual(cfg.zenfolio_username, "home_login@example.com")
+                self.assertEqual(cfg.zenfolio_password, "repo_dotenv_password")
+
+                (tmp_root / ".env").write_bytes(
+                    (
+                        "\ufeffZENFOLIO_USERNAME=repo_user@example.com\n"
+                        'ZENFOLIO_PASSWORD="repo_dotenv_password"\n'
+                    ).encode("utf-8")
+                )
+                self.assertEqual(cfg.zenfolio_username, "repo_user@example.com")
+                self.assertEqual(cfg.zenfolio_password, "repo_dotenv_password")
+
+                with patch("src.zenfolio_client.config", cfg):
+                    zf_dotenv = ZenfolioClient()
+                    self.assertTrue(zf_dotenv.is_configured())
+                    self.assertEqual(
+                        zf_dotenv._get_credentials(),
+                        ("repo_user@example.com", "repo_dotenv_password"),
+                    )
+
+                # 4. Process os.environ overrides PROJECT_ROOT/.env & ~/.env (unless placeholder)
+                os.environ["ZENFOLIO_USERNAME"] = "CHANGEME"
+                self.assertEqual(cfg.zenfolio_username, "repo_user@example.com")
+                os.environ["ZENFOLIO_USERNAME"] = "env_override@example.com"
+                os.environ["ZENFOLIO_PASSWORD"] = "env_override_pw"
+                self.assertEqual(cfg.zenfolio_username, "env_override@example.com")
+                self.assertEqual(cfg.zenfolio_password, "env_override_pw")
 
     def test_clamping_gallery_id_and_atomic_save(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ppb_cfg_") as tmp:
@@ -694,15 +804,20 @@ class TestZenfolioClientAndWorker(IsolatedBoothTestCase):
             ZenfolioClient.parse_upload_photo_id("<html><body>502 Bad Gateway</body></html>")
 
     def test_vanity_url_load_group_hierarchy_fallback(self) -> None:
+        global_config.data["zenfolio"]["gallery_id"] = None
         session = MagicMock()
+        rpc_methods: list[str] = []
 
         def _fake_post(url: str, **kwargs):
             resp = MagicMock()
             resp.status_code = 200
             payload = kwargs["json"]
             method = payload["method"]
+            rpc_methods.append(method)
             if method == "AuthenticatePlain":
                 resp.json.return_value = {"result": "tok_abc", "error": None}
+            elif method == "LoadPrivateProfile":
+                resp.json.return_value = {"result": None, "error": {"code": "E_UNSPECIFIED", "message": "Unmocked"}}
             elif method == "ResolveResult":
                 resp.json.return_value = {"result": None, "error": {"code": "E_INVALIDPARAM", "message": "Unsupported"}}
             elif method == "LoadGroupHierarchy":
@@ -740,11 +855,84 @@ class TestZenfolioClientAndWorker(IsolatedBoothTestCase):
             username="telis",
             password="pw",
             gallery_url="https://www.zenfolio.com/telis/e/holiday2026",
-            gallery_id=None,
+            gallery_id="",
             session=session,
         )
         target = client.resolve_target_gallery()
         self.assertEqual(target.gallery_id, 143105713)
+        self.assertIn("LoadGroupHierarchy", rpc_methods)
+
+    def test_custom_domain_vanity_resolution_with_email_login_and_delete_photo(self) -> None:
+        global_config.data["zenfolio"]["gallery_id"] = None
+        session = MagicMock()
+        rpc_log: list[tuple[str, list]] = []
+
+        def _fake_post(url: str, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            headers = kwargs.get("headers") or {}
+            payload = kwargs["json"]
+            method = payload["method"]
+            params = payload["params"]
+            rpc_log.append((method, list(params)))
+            if method == "AuthenticatePlain":
+                self.assertEqual(params, ["tanner@example.com", "secret_pw"])
+                resp.json.return_value = {"result": "tok_custom_domain", "error": None}
+            elif method == "LoadPrivateProfile":
+                self.assertEqual(headers.get("X-Zenfolio-Token"), "tok_custom_domain")
+                resp.json.return_value = {
+                    "result": {"$type": "User", "LoginName": "telis"},
+                    "error": None,
+                }
+            elif method == "ResolveResult":
+                # Must pass resolved owner LoginName 'telis' (NOT 'tanner@example.com') + '/plaid26'!
+                if params == ["telis", "/plaid26"]:
+                    resp.json.return_value = {
+                        "result": {
+                            "$type": "ResolveResult",
+                            "PhotoSet": {"$type": "PhotoSet", "Id": 143105713},
+                        },
+                        "error": None,
+                    }
+                else:
+                    resp.json.return_value = {
+                        "result": None,
+                        "error": {"code": "E_NOSUCHOBJECT", "message": "Not found"},
+                    }
+            elif method == "LoadPhotoSet":
+                self.assertEqual(params, [143105713, "Full", False])
+                resp.json.return_value = {
+                    "result": {
+                        "Id": 143105713,
+                        "Title": "Plaid Holiday Party",
+                        "Type": "Gallery",
+                        "PageUrl": "https://www.tannereli.com/plaid26",
+                        "UploadUrl": "https://up.zenfolio.com/telis/p143105713/upload.ashx",
+                        "PhotoCount": 12,
+                    },
+                    "error": None,
+                }
+            elif method == "DeletePhoto":
+                self.assertEqual(headers.get("X-Zenfolio-Token"), "tok_custom_domain")
+                resp.json.return_value = {"result": None, "error": None}
+            return resp
+
+        session.post.side_effect = _fake_post
+        client = ZenfolioClient(
+            username="tanner@example.com",
+            password="secret_pw",
+            gallery_url="https://www.tannereli.com/plaid26",
+            gallery_id="",
+            session=session,
+        )
+        target = client.resolve_target_gallery()
+        self.assertEqual(target.gallery_id, 143105713)
+        self.assertEqual(target.page_url, "https://www.tannereli.com/plaid26")
+        self.assertIn(("LoadPrivateProfile", []), rpc_log)
+        self.assertIn(("ResolveResult", ["telis", "/plaid26"]), rpc_log)
+
+        client.delete_photo(987654321)
+        self.assertEqual(rpc_log[-1], ("DeletePhoto", [987654321]))
 
     def test_zenfolio_worker_both_variant_idempotency_and_backoff(self) -> None:
         global_config.data["zenfolio"]["username"] = "telis"
@@ -1072,6 +1260,8 @@ class TestFastAPIEndToEndAndCLIs(IsolatedBoothTestCase):
         )
         self.assertEqual(proc_zf_help.returncode, 0)
         self.assertIn("--upload-test", proc_zf_help.stdout)
+        self.assertIn("--cleanup", proc_zf_help.stdout)
+        self.assertIn("https://www.tannereli.com/plaid26", proc_zf_help.stdout)
 
         proc_zf_placeholder = subprocess.run(
             [
@@ -1079,6 +1269,10 @@ class TestFastAPIEndToEndAndCLIs(IsolatedBoothTestCase):
                 str(PROJECT_ROOT / "test_zenfolio.py"),
                 "--config",
                 str(self.cfg_path),
+                "--username",
+                "your_zenfolio_username",
+                "--password",
+                "your_zenfolio_password",
             ],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
@@ -1472,7 +1666,7 @@ class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
             worker.stop(timeout=2.0)
 
     def test_qr_svg_iso18004_roundtrip_decode_and_api_endpoints(self) -> None:
-        target_url = "https://www.tannereli.com/p143105713"
+        target_url = "https://www.tannereli.com/plaid26"
         matrix = build_qr_matrix(target_url)
         size = len(matrix)
         version = (size - 17) // 4
@@ -1574,11 +1768,16 @@ class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
             self.assertIn("qr-modal", hud_html)
             self.assertIn("lightbox-modal", hud_html)
             self.assertIn("battery-warning-pill", hud_html)
+            self.assertIn(f'id="roaming-gallery-url">{target_url}<', hud_html)
+            self.assertIn(f'id="modal-qr-url">{target_url}<', hud_html)
+            self.assertNotIn("tannereli.com/p143105713", hud_html)
 
             app_js = client.get("/static/js/app.js").text
             self.assertIn('localStorage.getItem("ppbStandbyQrEnabled") !== "false"', app_js)
             self.assertIn("lastAutoPickedMaxPendingId", app_js)
             self.assertIn("filmstrip-star", app_js)
+            self.assertIn(target_url, app_js)
+            self.assertNotIn("tannereli.com/p143105713", app_js)
 
 
 class TestSprint41SequentialUploadsRatingsAndClientKit(IsolatedBoothTestCase):
