@@ -623,12 +623,47 @@ class ZenfolioClient:
                 )
             return fallback_username
 
+    def _extract_gallery_id_from_public_page(self, gallery_url: str) -> Optional[int]:
+        """Stage-3 vanity fallback: extract p<ID> from the live gallery HTML page."""
+        url = (gallery_url or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return None
+        try:
+            resp = self._session.get(
+                url,
+                headers={"User-Agent": self.USER_AGENT},
+                timeout=self.RPC_TIMEOUT,
+                allow_redirects=True,
+            )
+        except requests.RequestException as exc:
+            logger.debug("Public vanity page fetch failed for %r: %s", url, exc)
+            return None
+
+        if getattr(resp, "status_code", 0) != 200:
+            return None
+
+        final_url = str(getattr(resp, "url", "") or "")
+        from_url = self.extract_gallery_id_from_url(final_url)
+        if from_url is not None:
+            return from_url
+
+        html = str(getattr(resp, "text", "") or "")
+        match = re.search(
+            r"(?:[/\\'\"=])p(\d{7,15})(?:[/\\?'\"&,;\s]|$)",
+            html,
+            re.IGNORECASE,
+        )
+        if match:
+            return int(match.group(1))
+        return None
+
     def _resolve_vanity_gallery_id(self, gallery_url: str, username: str) -> int:
         """
         Resolve a vanity gallery URL that lacks /p(\\d+):
         1. Resolve owner LoginName via LoadPrivateProfile (supports email login + custom domain)
         2. Try ResolveResult([loginName, relativePath])
         3. Fallback to LoadGroupHierarchy([loginName, "Level1"]) PageUrl match
+        4. Fallback to public HTML page inspection (_extract_gallery_id_from_public_page)
         """
         effective_login = self._resolve_owner_login_name(username)
         login_name, rel_paths = self._derive_login_and_relative_paths(
@@ -651,25 +686,42 @@ class ZenfolioClient:
 
         # 2. Fallback: LoadGroupHierarchy([loginName, "Level1"]) PageUrl match
         target_norm = self._normalize_url_for_compare(gallery_url)
+        hierarchy_err: Optional[ZenfolioError] = None
+        root_group: Any = None
         try:
             root_group = self._call("LoadGroupHierarchy", [login_name, "Level1"])
         except ZenfolioError as exc:
-            raise ZenfolioPermanentError(
-                f"Could not resolve Zenfolio vanity URL {gallery_url!r} ({exc}). "
-                "Set zenfolio.gallery_id explicitly in config.json."
-            ) from exc
+            hierarchy_err = exc
+            logger.debug(
+                "LoadGroupHierarchy(%r, 'Level1') failed while resolving %r: %s",
+                login_name,
+                gallery_url,
+                exc,
+            )
 
-        for elem in self._walk_group_elements(root_group):
-            page_url = str(elem.get("PageUrl") or "")
-            if not page_url or not elem.get("Id"):
-                continue
-            # Only consider PhotoSets / Galleries (skip Groups)
-            elem_type = str(elem.get("$type") or elem.get("Type") or "").lower()
-            if "group" in elem_type and "photoset" not in elem_type and "gallery" not in elem_type:
-                continue
-            cand_norm = self._normalize_url_for_compare(page_url)
-            if cand_norm and (cand_norm == target_norm or target_norm.endswith(cand_norm)):
-                return int(elem["Id"])
+        if root_group is not None:
+            for elem in self._walk_group_elements(root_group):
+                page_url = str(elem.get("PageUrl") or "")
+                if not page_url or not elem.get("Id"):
+                    continue
+                # Only consider PhotoSets / Galleries (skip Groups)
+                elem_type = str(elem.get("$type") or elem.get("Type") or "").lower()
+                if "group" in elem_type and "photoset" not in elem_type and "gallery" not in elem_type:
+                    continue
+                cand_norm = self._normalize_url_for_compare(page_url)
+                if cand_norm and (cand_norm == target_norm or target_norm.endswith(cand_norm)):
+                    return int(elem["Id"])
+
+        # 3. Fallback: fetch the public vanity URL HTML to locate the p<ID> gallery slug
+        html_id = self._extract_gallery_id_from_public_page(gallery_url)
+        if html_id is not None:
+            return html_id
+
+        if hierarchy_err is not None:
+            raise ZenfolioPermanentError(
+                f"Could not resolve Zenfolio vanity URL {gallery_url!r} ({hierarchy_err}). "
+                "Set zenfolio.gallery_id explicitly in config.json."
+            ) from hierarchy_err
 
         raise ZenfolioPermanentError(
             f"Could not resolve Zenfolio gallery for URL {gallery_url!r}. "

@@ -934,6 +934,68 @@ class TestZenfolioClientAndWorker(IsolatedBoothTestCase):
         client.delete_photo(987654321)
         self.assertEqual(rpc_log[-1], ("DeletePhoto", [987654321]))
 
+    def test_vanity_url_public_page_html_fallback_when_hierarchy_fails(self) -> None:
+        global_config.data["zenfolio"]["gallery_id"] = None
+        session = MagicMock()
+        rpc_methods: list[str] = []
+
+        def _fake_post(url: str, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            method = kwargs["json"]["method"]
+            rpc_methods.append(method)
+            if method == "AuthenticatePlain":
+                resp.json.return_value = {"result": "tok_html", "error": None}
+            elif method == "LoadPrivateProfile":
+                resp.json.return_value = {
+                    "result": {"$type": "User", "LoginName": "telis"},
+                    "error": None,
+                }
+            elif method in ("ResolveResult", "LoadGroupHierarchy"):
+                resp.json.return_value = {
+                    "result": None,
+                    "error": {"code": "", "message": "An unexpected error has occurred."},
+                }
+            elif method == "LoadPhotoSet":
+                self.assertEqual(kwargs["json"]["params"], [143105713, "Full", False])
+                resp.json.return_value = {
+                    "result": {
+                        "Id": 140572127962570417,
+                        "Title": "Photobooth",
+                        "Type": "Gallery",
+                        "PageUrl": "https://www.tannereli.com/plaid26",
+                        "UploadUrl": "https://upload.creatorcdn.com/telis/p143105713/upload2.ushx",
+                        "PhotoCount": 0,
+                    },
+                    "error": None,
+                }
+            return resp
+
+        def _fake_get(url: str, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.url = "https://www.tannereli.com/plaid26"
+            resp.text = '<html><head><link rel="canonical" href="https://telis.zenfolio.com/p143105713"></head></html>'
+            return resp
+
+        session.post.side_effect = _fake_post
+        session.get.side_effect = _fake_get
+        client = ZenfolioClient(
+            username="tanner@example.com",
+            password="secret_pw",
+            gallery_url="https://www.tannereli.com/plaid26",
+            gallery_id="",
+            session=session,
+        )
+        target = client.resolve_target_gallery()
+        self.assertEqual(target.gallery_id, 140572127962570417)
+        self.assertEqual(target.title, "Photobooth")
+        self.assertEqual(target.page_url, "https://www.tannereli.com/plaid26")
+        self.assertIn("ResolveResult", rpc_methods)
+        self.assertIn("LoadGroupHierarchy", rpc_methods)
+        self.assertIn("LoadPhotoSet", rpc_methods)
+        session.get.assert_called_once()
+
     def test_zenfolio_worker_both_variant_idempotency_and_backoff(self) -> None:
         global_config.data["zenfolio"]["username"] = "telis"
         global_config.data["zenfolio"]["password"] = "secret"
