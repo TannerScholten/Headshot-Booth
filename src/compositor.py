@@ -1,0 +1,451 @@
+"""4x6" (3:2 / 2:3) Pillow image compositor for Party Print Booth.
+
+Responsibilities:
+- Decode incoming keeper JPEGs in memory and normalize orientation via EXIF transpose.
+- Center-crop to 3:2 (1800x1200 landscape) or 2:3 (1200x1800 portrait) using single-pass
+  subpixel LANCZOS resampling so the underlying photograph always bleeds edge-to-edge.
+- Optionally alpha-composite purpose-formatted transparent RGBA PNG overlays
+  (assets/overlay.png for landscape, assets/overlay_portrait.png for portrait), guarding
+  against landscape/portrait overlay orientation mismatches so text is never squashed or
+  stretched, and inset-scaling by bleed_shrink_percent / bleed_shrink_percent_portrait
+  (0.0..3.0% per edge) so SELPHY CP1500 borderless overspray never clips branding.
+- Expose fast mtime-cached get_overlay_status() diagnostics for HUD state polling.
+- Save untouched raw bytes to shoot_folders/originals/ and 4:4:4 300-DPI JPEGs to
+  shoot_folders/framed/ via atomic temp-file + fsync + os.replace writes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import io
+import logging
+import os
+from pathlib import Path
+import re
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
+
+from PIL import Image, ImageOps
+
+from src.config import PROJECT_ROOT, config as default_config
+
+logger = logging.getLogger(__name__)
+
+_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_MULTI_UNDERSCORE_RE = re.compile(r"_+")
+
+_STATUS_CACHE_LOCK = threading.Lock()
+_OVERLAY_PROBE_CACHE: Dict[str, Tuple[int, int, Dict[str, Any], Optional[str]]] = {}
+
+
+@dataclass(frozen=True)
+class CompositeResult:
+    """Metadata and output file paths produced for a composited keeper."""
+
+    job_number: int
+    filename: str
+    original_path: str
+    framed_path: str
+    orientation: str  # "landscape" | "portrait"
+    width: int
+    height: int
+    overlay_applied: bool
+    bleed_shrink_percent: float
+
+    @property
+    def original_file(self) -> Path:
+        return Path(self.original_path)
+
+    @property
+    def framed_file(self) -> Path:
+        return Path(self.framed_path)
+
+
+def sanitize_stem(original_filename: str) -> str:
+    """Return a filesystem- and URL-safe filename stem."""
+    raw_name = Path(original_filename or "keeper.jpg").name
+    stem = Path(raw_name).stem
+    cleaned = _SAFE_STEM_RE.sub("_", stem)
+    cleaned = _MULTI_UNDERSCORE_RE.sub("_", cleaned).strip("._-")
+    if not cleaned:
+        cleaned = "keeper"
+    return cleaned[:64]
+
+
+def build_canonical_filename(job_number: int, original_filename: str) -> str:
+    """Format canonical '{job_number:04d}_{safe_stem}.jpg' without double-prefixing."""
+    prefix = f"{int(job_number):04d}_"
+    stem = sanitize_stem(original_filename)
+    if stem.startswith(prefix) and len(stem) > len(prefix):
+        return f"{stem}.jpg"
+    return f"{prefix}{stem}.jpg"
+
+
+def center_crop_resize(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Single-pass subpixel center-crop ('Cover') and LANCZOS resize to (target_w, target_h)."""
+    if target_w <= 0 or target_h <= 0:
+        raise ValueError(f"Invalid target dimensions: {target_w}x{target_h}")
+
+    rgb = img.convert("RGB")
+    src_w, src_h = rgb.size
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError(f"Invalid source image dimensions: {src_w}x{src_h}")
+
+    src_aspect = src_w / src_h
+    dst_aspect = target_w / target_h
+
+    if abs(src_aspect - dst_aspect) < 1e-6:
+        box = (0.0, 0.0, float(src_w), float(src_h))
+    elif src_aspect > dst_aspect:
+        # Source is wider than target aspect: trim left/right symmetrically.
+        crop_w = src_h * dst_aspect
+        x0 = (src_w - crop_w) / 2.0
+        box = (x0, 0.0, x0 + crop_w, float(src_h))
+    else:
+        # Source is taller than target aspect: trim top/bottom symmetrically.
+        crop_h = src_w / dst_aspect
+        y0 = (src_h - crop_h) / 2.0
+        box = (0.0, y0, float(src_w), y0 + crop_h)
+
+    return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS, box=box)
+
+
+def clamp_bleed_shrink_percent(value: float) -> float:
+    """Clamp bleed_shrink_percent strictly to [0.0, 3.0]."""
+    return max(0.0, min(3.0, float(value)))
+
+
+def is_overlay_orientation_compatible(
+    expected_orientation: str,
+    ov_width: int,
+    ov_height: int,
+) -> bool:
+    """Return False if overlay aspect orientation opposes expected_orientation."""
+    if ov_width <= 0 or ov_height <= 0:
+        return False
+    if expected_orientation == "portrait" and ov_width > ov_height:
+        return False
+    if expected_orientation == "landscape" and ov_height > ov_width:
+        return False
+    return True
+
+
+def apply_overlay_with_bleed(
+    photo_rgb: Image.Image,
+    overlay_img: Image.Image,
+    bleed_shrink_percent: float = 2.5,
+) -> Image.Image:
+    """Alpha-composite an RGBA overlay inset by bleed_shrink_percent per edge.
+
+    The underlying photo_rgb remains 100% full-bleed edge-to-edge so SELPHY CP1500
+    borderless overspray (~2.1-2.6% per edge) prints real photograph pixels right off
+    the physical paper edge without white/black slivers, while overlay graphics/text
+    stay safely inside the 100x148 mm tear-off card boundary.
+    """
+    target_w, target_h = photo_rgb.size
+    p = clamp_bleed_shrink_percent(bleed_shrink_percent)
+
+    # Always convert to RGBA BEFORE resize so palette-transparency ('P') PNGs decode
+    # properly and Pillow uses premultiplied-alpha LANCZOS without dark text halos.
+    ov_rgba = overlay_img.convert("RGBA")
+
+    if p == 0.0 and ov_rgba.size == (target_w, target_h):
+        overlay_layer = ov_rgba
+    else:
+        scale = 1.0 - 2.0 * (p / 100.0)
+        ow = max(1, round(target_w * scale))
+        oh = max(1, round(target_h * scale))
+        ov_scaled = ov_rgba.resize((ow, oh), Image.Resampling.LANCZOS)
+        overlay_layer = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+        offset_x = (target_w - ow) // 2
+        offset_y = (target_h - oh) // 2
+        overlay_layer.paste(ov_scaled, (offset_x, offset_y))
+
+    base_rgba = photo_rgb.convert("RGBA")
+    return Image.alpha_composite(base_rgba, overlay_layer).convert("RGB")
+
+
+def _resolve_path(raw_path: Any, fallback_rel: str) -> Path:
+    if raw_path is None or str(raw_path).strip() == "":
+        p = Path(fallback_rel)
+    elif isinstance(raw_path, Path):
+        p = raw_path
+    else:
+        p = Path(os.path.expanduser(os.path.expandvars(str(raw_path))))
+    return p if p.is_absolute() else (PROJECT_ROOT / p)
+
+
+def _resolve_optional_overlay_path(raw_path: Any) -> Optional[Path]:
+    if raw_path is None or str(raw_path).strip() == "":
+        return None
+    p = (
+        raw_path
+        if isinstance(raw_path, Path)
+        else Path(os.path.expanduser(os.path.expandvars(str(raw_path))))
+    )
+    return p if p.is_absolute() else (PROJECT_ROOT / p)
+
+
+def _resolve_portrait_bleed_shrink(active_cfg: Any) -> float:
+    """Resolve portrait bleed_shrink_percent, falling back cleanly to landscape bleed."""
+    raw_portrait = getattr(active_cfg, "bleed_shrink_percent_portrait", None)
+    if raw_portrait is None:
+        comp_dict = getattr(active_cfg, "compositor_config", None)
+        if isinstance(comp_dict, dict):
+            raw_portrait = comp_dict.get("bleed_shrink_percent_portrait")
+    if raw_portrait is not None and str(raw_portrait).strip() != "":
+        try:
+            return clamp_bleed_shrink_percent(float(raw_portrait))
+        except (TypeError, ValueError):
+            pass
+    return clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 2.5))
+
+
+def _probe_single_overlay(
+    ov_path: Optional[Path],
+    expected_orientation: str,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Inspect overlay file existence, dimensions, and orientation compatibility (mtime-cached)."""
+    if ov_path is None:
+        info = {
+            "path": "",
+            "exists": False,
+            "width": None,
+            "height": None,
+            "orientation_ok": False,
+        }
+        return info, f"No {expected_orientation} overlay path configured."
+
+    resolved_str = str(ov_path)
+    try:
+        st = ov_path.stat()
+    except OSError:
+        info = {
+            "path": resolved_str,
+            "exists": False,
+            "width": None,
+            "height": None,
+            "orientation_ok": False,
+        }
+        return (
+            info,
+            f"Missing {expected_orientation} overlay '{ov_path.name}' "
+            f"(run 'python build_overlays.py' or place a {expected_orientation} RGBA PNG at {resolved_str}).",
+        )
+
+    cache_key = f"{expected_orientation}:{resolved_str}"
+    with _STATUS_CACHE_LOCK:
+        cached = _OVERLAY_PROBE_CACHE.get(cache_key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return dict(cached[2]), cached[3]
+
+    try:
+        with Image.open(ov_path) as im:
+            w, h = int(im.width), int(im.height)
+    except Exception as exc:
+        info = {
+            "path": resolved_str,
+            "exists": True,
+            "width": None,
+            "height": None,
+            "orientation_ok": False,
+        }
+        warn = f"Unreadable {expected_orientation} overlay '{ov_path.name}': {exc}"
+        with _STATUS_CACHE_LOCK:
+            _OVERLAY_PROBE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(info), warn)
+        return info, warn
+
+    orient_ok = is_overlay_orientation_compatible(expected_orientation, w, h)
+    info = {
+        "path": resolved_str,
+        "exists": True,
+        "width": w,
+        "height": h,
+        "orientation_ok": orient_ok,
+    }
+    warn = None
+    if not orient_ok:
+        expected_dims = "1800x1200" if expected_orientation == "landscape" else "1200x1800"
+        warn = (
+            f"Overlay orientation mismatch: {expected_orientation} overlay '{ov_path.name}' is "
+            f"{w}x{h} px (expected {expected_dims} {expected_orientation}). "
+            f"Compositor will skip it rather than stretching/squashing text."
+        )
+
+    with _STATUS_CACHE_LOCK:
+        _OVERLAY_PROBE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(info), warn)
+    return info, warn
+
+
+def get_overlay_status(cfg: Optional[Any] = None) -> Dict[str, Any]:
+    """Return landscape & portrait overlay health and orientation warnings for HUD state."""
+    active_cfg = cfg if cfg is not None else default_config
+    land_path = _resolve_optional_overlay_path(
+        getattr(active_cfg, "overlay_path", "assets/overlay.png")
+    )
+    port_path = _resolve_optional_overlay_path(
+        getattr(active_cfg, "overlay_portrait_path", "assets/overlay_portrait.png")
+    )
+
+    land_info, land_warn = _probe_single_overlay(land_path, "landscape")
+    port_info, port_warn = _probe_single_overlay(port_path, "portrait")
+
+    warnings: List[str] = []
+    if land_warn:
+        warnings.append(land_warn)
+    if port_warn:
+        warnings.append(port_warn)
+
+    return {
+        "landscape": land_info,
+        "portrait": port_info,
+        "warnings": warnings,
+    }
+
+
+def _atomic_write_bytes(dest_path: Path, payload: bytes) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tid = threading.get_ident()
+    tmp_path = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}.{tid}.{uuid.uuid4().hex[:6]}"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_save_jpeg(dest_path: Path, img_rgb: Image.Image, quality: int, dpi: int) -> None:
+    buf = io.BytesIO()
+    img_rgb.convert("RGB").save(
+        buf,
+        format="JPEG",
+        quality=max(1, min(100, int(quality))),
+        subsampling=0,  # 4:4:4 chroma keeps fine metallic/colored overlay edges razor-sharp
+        dpi=(int(dpi), int(dpi)),
+        optimize=True,
+    )
+    _atomic_write_bytes(dest_path, buf.getvalue())
+
+
+def process_keeper_bytes(
+    raw_bytes: bytes,
+    original_filename: str,
+    job_number: int,
+    cfg: Optional[Any] = None,
+) -> CompositeResult:
+    """Decode, orient, crop, overlay, and atomically persist original + framed JPEGs."""
+    if not raw_bytes:
+        raise ValueError("Cannot process empty image payload.")
+
+    active_cfg = cfg if cfg is not None else default_config
+
+    # Decode and verify image completely in memory before writing anything to disk.
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as src_img:
+            src_img.load()
+            oriented_rgb = ImageOps.exif_transpose(src_img).convert("RGB")
+    except Exception as exc:
+        raise ValueError(f"Invalid or unreadable image data for '{original_filename}': {exc}") from exc
+
+    cfg_w = int(getattr(active_cfg, "output_width", 1800))
+    cfg_h = int(getattr(active_cfg, "output_height", 1200))
+    long_edge = max(cfg_w, cfg_h)
+    short_edge = min(cfg_w, cfg_h)
+
+    if oriented_rgb.width >= oriented_rgb.height:
+        orientation = "landscape"
+        target_w, target_h = long_edge, short_edge
+        raw_ov = getattr(active_cfg, "overlay_path", "assets/overlay.png")
+        bleed_shrink = clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 2.5))
+    else:
+        orientation = "portrait"
+        target_w, target_h = short_edge, long_edge
+        raw_ov = getattr(active_cfg, "overlay_portrait_path", "assets/overlay_portrait.png")
+        bleed_shrink = _resolve_portrait_bleed_shrink(active_cfg)
+
+    dpi = int(getattr(active_cfg, "dpi", 300))
+    jpeg_quality = int(getattr(active_cfg, "jpeg_quality", 95))
+
+    photo_rgb = center_crop_resize(oriented_rgb, target_w, target_h)
+
+    overlay_applied = False
+    framed_rgb = photo_rgb
+    ov_path = _resolve_optional_overlay_path(raw_ov)
+    if ov_path is not None and ov_path.is_file():
+        try:
+            with Image.open(ov_path) as ov_src:
+                if not is_overlay_orientation_compatible(orientation, ov_src.width, ov_src.height):
+                    logger.warning(
+                        "Skipping %s overlay '%s' (%dx%d): wrong aspect orientation for %dx%d %s photo "
+                        "(never stretch or squash text/logos across orientations).",
+                        orientation,
+                        ov_path,
+                        ov_src.width,
+                        ov_src.height,
+                        target_w,
+                        target_h,
+                        orientation,
+                    )
+                else:
+                    ov_src.load()
+                    framed_rgb = apply_overlay_with_bleed(photo_rgb, ov_src, bleed_shrink)
+                    overlay_applied = True
+        except Exception as exc:
+            logger.warning("Failed to apply %s overlay '%s'; continuing without overlay: %s", orientation, ov_path, exc)
+    elif ov_path is not None:
+        logger.warning(
+            "Configured %s overlay '%s' not found; saving clean full-bleed 4x6 photo.",
+            orientation,
+            ov_path,
+        )
+
+    filename = build_canonical_filename(job_number, original_filename)
+    originals_dir = _resolve_path(getattr(active_cfg, "originals_dir", None), "shoot_folders/originals")
+    framed_dir = _resolve_path(getattr(active_cfg, "framed_dir", None), "shoot_folders/framed")
+
+    original_dest = originals_dir / filename
+    framed_dest = framed_dir / filename
+
+    _atomic_write_bytes(original_dest, raw_bytes)
+    _atomic_save_jpeg(framed_dest, framed_rgb, quality=jpeg_quality, dpi=dpi)
+
+    return CompositeResult(
+        job_number=int(job_number),
+        filename=filename,
+        original_path=str(original_dest.resolve()),
+        framed_path=str(framed_dest.resolve()),
+        orientation=orientation,
+        width=target_w,
+        height=target_h,
+        overlay_applied=overlay_applied,
+        bleed_shrink_percent=bleed_shrink,
+    )
+
+
+# Alias for callers expecting compositor.process_keeper(...)
+process_keeper = process_keeper_bytes
+
+
+def process_keeper_file(
+    source_path: str | Path,
+    job_number: int,
+    cfg: Optional[Any] = None,
+) -> CompositeResult:
+    """Convenience wrapper that reads bytes from an existing file path."""
+    path_obj = Path(source_path)
+    raw_bytes = path_obj.read_bytes()
+    return process_keeper_bytes(
+        raw_bytes=raw_bytes,
+        original_filename=path_obj.name,
+        job_number=job_number,
+        cfg=cfg,
+    )

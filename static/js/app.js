@@ -1,625 +1,934 @@
-// --- Global State & Elements ---
-let activeAttendeeId = null;
-let searchDebounceTimer = null;
-let highlightedIndex = 0;
-let chimeEnabled = localStorage.getItem("chimeEnabled") !== "false";
-let currentFilter = "unshot";
+// Party Print Booth Operator HUD Controller
 
-const searchInput = document.getElementById("search-input");
-const attendeeList = document.getElementById("attendee-list");
-const activeCard = document.getElementById("active-card");
-const walkinModal = document.getElementById("walkin-modal");
-const queueList = document.getElementById("queue-list");
-const btnSync = document.getElementById("btn-sync-google");
+const POLL_INTERVAL_MS = 1000;
 
-// --- Initialization ---
+let latestState = null;
+let currentKeeperId = null;
+let currentKeeperMode = null; // "pending" | "recent" | null
+let selectedPendingJobId = null;
+let lastSeenMaxPendingId = 0;
+let pollInFlight = false;
+let consecutivePollErrors = 0;
+let chimeEnabled = localStorage.getItem("ppbChimeEnabled") !== "false";
+let burstUploadOthers = localStorage.getItem("ppbBurstUploadOthers") !== "false";
+let queueFilter = localStorage.getItem("ppbQueueFilter") || "all";
+let sharedAudioCtx = null;
+let labelDirtyForJobId = null;
+
+// DOM References
+const connDot = document.getElementById("conn-dot");
+const printerStatusPill = document.getElementById("printer-status-pill");
+const queueEtaPill = document.getElementById("queue-eta-pill");
+const trayCard = document.getElementById("tray-card");
+const trayCountEl = document.getElementById("tray-count");
+const ribbonCard = document.getElementById("ribbon-card");
+const ribbonCountEl = document.getElementById("ribbon-count");
+const totalPrintedEl = document.getElementById("total-printed");
+const btnPauseResume = document.getElementById("btn-pause-resume");
+const zfUploadedEl = document.getElementById("zf-uploaded");
+const zfPendingEl = document.getElementById("zf-pending");
+const zfFailedEl = document.getElementById("zf-failed");
+const btnZfToggle = document.getElementById("btn-zf-toggle");
+const btnZfRetry = document.getElementById("btn-zf-retry");
+const btnChime = document.getElementById("btn-chime");
+
+const offlineBanner = document.getElementById("offline-banner");
+const pauseBanner = document.getElementById("pause-banner");
+const pauseBannerIcon = document.getElementById("pause-banner-icon");
+const pauseBannerTitle = document.getElementById("pause-banner-title");
+const pauseBannerSub = document.getElementById("pause-banner-sub");
+const pauseBannerActions = document.getElementById("pause-banner-actions");
+
+const keeperJobBadge = document.getElementById("keeper-job-badge");
+const keeperOrientBadge = document.getElementById("keeper-orient-badge");
+const keeperWaitingBadge = document.getElementById("keeper-waiting-badge");
+const keeperStatusNote = document.getElementById("keeper-status-note");
+const pendingFilmstrip = document.getElementById("pending-filmstrip");
+const burstBar = document.getElementById("burst-bar");
+const chkBurstDigital = document.getElementById("chk-burst-digital");
+const burstCheckboxText = document.getElementById("burst-checkbox-text");
+const allDigitalCount = document.getElementById("all-digital-count");
+
+const keeperEmpty = document.getElementById("keeper-empty");
+const keeperPreviewImg = document.getElementById("keeper-preview-img");
+const keeperLabelInput = document.getElementById("keeper-label-input");
+const btnSaveLabel = document.getElementById("btn-save-label");
+const copiesGrid = document.getElementById("copies-grid");
+const btnDigitalOnly = document.getElementById("btn-digital-only");
+const btnDiscardKeeper = document.getElementById("btn-discard-keeper");
+const btnReprintLatest = document.getElementById("btn-reprint-latest");
+
+const queueSummaryEl = document.getElementById("queue-summary");
+const queueListEl = document.getElementById("queue-list");
+
 document.addEventListener("DOMContentLoaded", () => {
-    updateChimeButtonUI();
+    updateChimeButton();
+    setupBurstCheckbox();
+    updateQueueFilterUI();
     setupKeyboardShortcuts();
-    setupSearchInput();
-    refreshOutbox();
-
-    if (btnSync) {
-        btnSync.addEventListener("click", syncGoogle);
-    }
-
-    // Initial poll and live update loop every 4 seconds
-    pollStatus();
-    setInterval(pollStatus, 4000);
+    setupLabelInput();
+    pollState();
+    setInterval(pollState, POLL_INTERVAL_MS);
 });
 
-// --- Fullscreen Toggle ---
-function toggleFullscreen() {
-    if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen().catch(err => {
-            console.log("Fullscreen error:", err);
-        });
-    } else {
-        if (document.exitFullscreen) {
-            document.exitFullscreen();
+function setupBurstCheckbox() {
+    if (!chkBurstDigital) return;
+    chkBurstDigital.checked = burstUploadOthers;
+    chkBurstDigital.addEventListener("change", () => {
+        burstUploadOthers = chkBurstDigital.checked;
+        localStorage.setItem("ppbBurstUploadOthers", burstUploadOthers);
+    });
+}
+
+// --- Hotkeys (strictly suppressed when typing in inputs/textareas/selects) ---
+function isTypingElement(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+}
+
+function setupKeyboardShortcuts() {
+    document.addEventListener("keydown", (e) => {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+        const modal = document.getElementById("consumables-modal");
+        if (modal && !modal.classList.contains("hidden")) {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                closeConsumablesModal();
+            }
+            return;
         }
-    }
+
+        if (isTypingElement(e.target) || isTypingElement(document.activeElement)) {
+            if (e.key === "Escape") {
+                document.activeElement.blur();
+            }
+            return;
+        }
+
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            const pendingJobs = latestState?.pending_copies_jobs || [];
+            if (pendingJobs.length > 1) {
+                e.preventDefault();
+                stepPendingSelection(e.key === "ArrowRight" ? 1 : -1);
+            }
+            return;
+        }
+
+        if ((e.key === "a" || e.key === "A")) {
+            const pendingJobs = latestState?.pending_copies_jobs || [];
+            if (pendingJobs.length > 1) {
+                e.preventDefault();
+                confirmAllPendingDigital();
+            }
+            return;
+        }
+
+        if (e.key >= "1" && e.key <= "6") {
+            if (currentKeeperId && currentKeeperMode === "pending") {
+                e.preventDefault();
+                confirmSelectedKeeper(parseInt(e.key, 10));
+            }
+            return;
+        }
+
+        if (e.key === "0") {
+            if (currentKeeperId && currentKeeperMode === "pending") {
+                e.preventDefault();
+                confirmSelectedKeeper(0);
+            }
+        }
+    });
 }
 
-// --- Roster Filtering ---
-function setFilter(filterType) {
-    currentFilter = filterType;
-    document.querySelectorAll(".filter-pill").forEach(pill => pill.classList.remove("active"));
-    const activePill = document.getElementById(`pill-${filterType}`);
-    if (activePill) activePill.classList.add("active");
-    fetchSearch(searchInput.value);
+function setupLabelInput() {
+    keeperLabelInput.addEventListener("input", () => {
+        if (currentKeeperId) {
+            labelDirtyForJobId = currentKeeperId;
+        }
+    });
+    keeperLabelInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            saveCurrentLabel();
+            keeperLabelInput.blur();
+        }
+    });
 }
 
-// --- Audio Cue (Web Audio API Synthesizer) ---
+// --- Audio Cue (Single Reused AudioContext) ---
 function toggleChime() {
     chimeEnabled = !chimeEnabled;
-    localStorage.setItem("chimeEnabled", chimeEnabled);
-    updateChimeButtonUI();
-    showToast(`Audio Chime ${chimeEnabled ? "Enabled" : "Muted"}`, "info");
+    localStorage.setItem("ppbChimeEnabled", chimeEnabled);
+    updateChimeButton();
     if (chimeEnabled) playChime();
 }
 
-function updateChimeButtonUI() {
-    const icon = document.getElementById("chime-icon");
-    const label = document.getElementById("chime-label");
-    if (icon && label) {
-        icon.textContent = chimeEnabled ? "🔔" : "🔕";
-        label.textContent = chimeEnabled ? "Chime: ON" : "Chime: OFF";
+function updateChimeButton() {
+    if (btnChime) {
+        btnChime.textContent = chimeEnabled ? "🔔" : "🔕";
+        btnChime.title = chimeEnabled ? "Chime ON (click to mute)" : "Chime OFF (click to enable)";
     }
 }
 
 function playChime() {
     if (!chimeEnabled) return;
     try {
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        const now = audioCtx.currentTime;
-        
-        // High tone
-        const osc1 = audioCtx.createOscillator();
-        const gain1 = audioCtx.createGain();
-        osc1.type = "sine";
-        osc1.frequency.setValueAtTime(587.33, now); // D5
-        gain1.gain.setValueAtTime(0.15, now);
-        gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-        osc1.connect(gain1);
-        gain1.connect(audioCtx.destination);
-        osc1.start(now);
-        osc1.stop(now + 0.35);
-
-        // Harmonizing higher tone
-        const osc2 = audioCtx.createOscillator();
-        const gain2 = audioCtx.createGain();
-        osc2.type = "sine";
-        osc2.frequency.setValueAtTime(880.00, now + 0.08); // A5
-        gain2.gain.setValueAtTime(0.15, now + 0.08);
-        gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-        osc2.connect(gain2);
-        gain2.connect(audioCtx.destination);
-        osc2.start(now + 0.08);
-        osc2.stop(now + 0.45);
-    } catch (e) {
-        // AudioContext may require initial user gesture
+        if (!sharedAudioCtx) {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return;
+            sharedAudioCtx = new Ctx();
+        }
+        if (sharedAudioCtx.state === "suspended") {
+            sharedAudioCtx.resume().catch(() => {});
+        }
+        const now = sharedAudioCtx.currentTime;
+        const osc = sharedAudioCtx.createOscillator();
+        const gain = sharedAudioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(659.25, now); // E5
+        osc.frequency.setValueAtTime(880.0, now + 0.08); // A5
+        gain.gain.setValueAtTime(0.14, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+        osc.connect(gain);
+        gain.connect(sharedAudioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.34);
+    } catch (_) {
+        // Ignore if browser blocks autoplay before user interaction
     }
 }
 
-// --- Keyboard Shortcuts & Arrow Navigation ---
-function setupKeyboardShortcuts() {
-    document.addEventListener("keydown", (e) => {
-        // Alt+N -> Open Walk-In Modal
-        if (e.altKey && (e.key === "n" || e.key === "N")) {
-            e.preventDefault();
-            openWalkInModal();
-            return;
-        }
-
-        // "/" -> Focus search input
-        if (e.key === "/" && document.activeElement !== searchInput && !walkinModal.classList.contains("active")) {
-            e.preventDefault();
-            searchInput.focus();
-            searchInput.select();
-            return;
-        }
-
-        // Escape -> Close modal or clear search
-        if (e.key === "Escape") {
-            const qrModal = document.getElementById("qr-modal");
-            if (qrModal && qrModal.classList.contains("active")) {
-                closeQrModal();
-            } else if (walkinModal.classList.contains("active")) {
-                closeWalkInModal();
-            } else if (searchInput.value) {
-                clearSearch();
-            }
-            return;
-        }
-
-        const items = attendeeList.querySelectorAll(".attendee-item");
-        if (items.length === 0) return;
-
-        // ArrowDown -> Move down in search results
-        if (e.key === "ArrowDown") {
-            e.preventDefault();
-            highlightedIndex = Math.min(highlightedIndex + 1, items.length - 1);
-            updateHighlightedItem(items);
-            return;
-        }
-
-        // ArrowUp -> Move up in search results
-        if (e.key === "ArrowUp") {
-            e.preventDefault();
-            highlightedIndex = Math.max(highlightedIndex - 1, 0);
-            updateHighlightedItem(items);
-            return;
-        }
-
-        // Enter in search -> Select highlighted result
-        if (e.key === "Enter" && document.activeElement === searchInput) {
-            e.preventDefault();
-            if (highlightedIndex >= 0 && highlightedIndex < items.length) {
-                items[highlightedIndex].click();
-            }
-        }
-    });
+function toggleFullscreen() {
+    if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+    } else if (document.exitFullscreen) {
+        document.exitFullscreen();
+    }
 }
 
-function updateHighlightedItem(items) {
-    items.forEach((item, idx) => {
-        if (idx === highlightedIndex) {
-            item.classList.add("highlighted");
-            item.scrollIntoView({ block: "nearest" });
-        } else {
-            item.classList.remove("highlighted");
-        }
-    });
-}
-
-// --- Live Search & Barcode Parsing ---
-function setupSearchInput() {
-    searchInput.addEventListener("input", () => {
-        clearTimeout(searchDebounceTimer);
-        searchDebounceTimer = setTimeout(() => {
-            let val = searchInput.value.trim();
-            // Clean common QR/badge scanner prefixes (e.g. ID:1001 or URL?id=1001)
-            const idMatch = val.match(/(?:id[=:]\s*|\bid\s*)(\d{4})/i);
-            if (idMatch) {
-                val = idMatch[1];
-                searchInput.value = val;
-            }
-            fetchSearch(val);
-        }, 150);
-    });
-}
-
-async function fetchSearch(query) {
+// --- 1-Second State Polling (In-Flight Guarded) ---
+async function pollState() {
+    if (pollInFlight) return;
+    pollInFlight = true;
     try {
-        const resp = await fetch(`/api/search?q=${encodeURIComponent(query)}&filter_type=${encodeURIComponent(currentFilter)}`);
-        const data = await resp.json();
-        renderAttendeeList(data.results);
-    } catch (e) {
-        console.error("Search error:", e);
-    }
-}
-
-function clearSearch() {
-    searchInput.value = "";
-    fetchSearch("");
-    searchInput.focus();
-}
-
-function renderAttendeeList(attendees) {
-    if (!attendees || attendees.length === 0) {
-        attendeeList.innerHTML = `
-            <div style="padding: 24px; text-align: center; color: #64748b;">
-                <p style="margin: 0 0 12px 0;">No matching attendees found.</p>
-                <div style="display: flex; gap: 8px; justify-content: center;">
-                    <button class="btn btn-secondary btn-sm" onclick="syncGoogle()">🔄 Sync Form Now</button>
-                    <button class="btn btn-primary btn-sm" onclick="openWalkInModal()">⚡ Quick Walk-In (Alt+N)</button>
-                </div>
-            </div>`;
-        highlightedIndex = -1;
-        return;
-    }
-
-    // Auto-highlight first item only when user has typed an active search query
-    const hasQuery = searchInput.value.trim().length > 0;
-    highlightedIndex = hasQuery ? 0 : -1;
-
-    attendeeList.innerHTML = attendees.map((a, idx) => `
-        <div class="attendee-item ${idx === highlightedIndex ? 'highlighted' : ''} ${activeAttendeeId === a.id ? 'selected' : ''}" onclick="selectAttendee(${a.id})">
-            <div class="item-left">
-                <span class="item-id">#${a.id}</span>
-                <div class="item-info">
-                    <span class="item-name">${escapeHtml(a.first_name)} ${escapeHtml(a.last_name)}</span>
-                    <span class="item-sub">
-                        ${a.title ? escapeHtml(a.title) : ''}
-                        ${a.organization ? ` &bull; ${escapeHtml(a.organization)}` : ''}
-                    </span>
-                </div>
-            </div>
-            <div class="item-right">
-                <span class="item-email">${escapeHtml(a.email)}</span>
-                ${a.photo_count > 0 ? `<span class="badge badge-success">${a.photo_count} photos</span>` : ''}
-            </div>
-        </div>
-    `).join("");
-}
-
-// --- Active Subject Selection ---
-async function selectAttendee(id) {
-    try {
-        const resp = await fetch(`/api/active/${id}`, { method: "POST" });
-        const data = await resp.json();
-        if (data.status === "success") {
-            activeAttendeeId = id;
-            renderActiveCard(data.active);
-            fetchSearch(searchInput.value);
-            playChime();
-            showToast(`Active: ${data.active.first_name} ${data.active.last_name}`, "info");
+        const resp = await fetch("/api/state", { cache: "no-store" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const state = await resp.json();
+        consecutivePollErrors = 0;
+        offlineBanner.classList.add("hidden");
+        connDot.classList.add("online");
+        connDot.classList.remove("offline");
+        latestState = state;
+        renderState(state);
+    } catch (err) {
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors >= 2) {
+            offlineBanner.classList.remove("hidden");
+            connDot.classList.remove("online");
+            connDot.classList.add("offline");
         }
-    } catch (e) {
-        showToast("Error setting active attendee", "error");
-    }
-}
-
-async function clearActive() {
-    try {
-        const resp = await fetch("/api/active/clear", { method: "POST" });
-        const data = await resp.json();
-        activeAttendeeId = null;
-        renderActiveCard(null);
-        fetchSearch(searchInput.value);
-        showToast("Active subject cleared", "info");
-    } catch (e) {
-        showToast("Error clearing active subject", "error");
-    }
-}
-
-async function newSession(id) {
-    try {
-        const resp = await fetch(`/api/session/new/${id}`, { method: "POST" });
-        const data = await resp.json();
-        showToast(`Created Outfit Session #${data.session_number}!`, "success");
-        renderActiveCard(data.active);
-    } catch (e) {
-        showToast("Error creating new session", "error");
-    }
-}
-
-async function resendEmail(id) {
-    try {
-        showToast("Sending gallery email...", "info");
-        const resp = await fetch(`/api/attendee/${id}/resend-email`, { method: "POST" });
-        const data = await resp.json();
-        if (resp.ok) {
-            showToast(data.message, "success");
-        } else {
-            showToast(data.detail || "Failed to send email", "error");
-        }
-    } catch (e) {
-        showToast("Network error resending email", "error");
-    }
-}
-
-function copyGalleryUrl(url) {
-    if (!url) return;
-    navigator.clipboard.writeText(url).then(() => {
-        showToast("Gallery link copied to clipboard! 📋", "success");
-    }).catch(() => {
-        prompt("Copy gallery URL:", url);
-    });
-}
-
-async function retryFailedDeliveries() {
-    try {
-        showToast("Retrying failed deliveries...", "info");
-        const resp = await fetch("/api/outbox/retry-failed", { method: "POST" });
-        const data = await resp.json();
-        showToast(data.message, data.status === "success" ? "success" : "info");
-        refreshOutbox();
-        pollStatus();
-    } catch (e) {
-        showToast("Failed to retry outbox", "error");
-    }
-}
-
-function renderActiveCard(attendee) {
-    if (!attendee) {
-        activeCard.classList.remove("active-selected");
-        activeCard.style.display = "flex";
-        activeCard.style.justifyContent = "space-between";
-        activeCard.style.alignItems = "center";
-        activeCard.style.padding = "10px 18px";
-        activeCard.style.minHeight = "80px";
-        activeCard.style.gap = "16px";
-        activeCard.innerHTML = `
-            <div class="active-left-col empty-state-compact" style="flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 4px;">
-                <div class="active-header-row">
-                    <span class="active-tag" style="font-size: 10px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase;">CURRENT ACTIVE SUBJECT</span>
-                </div>
-                <div class="active-name-row" style="display: flex; align-items: baseline; gap: 12px;">
-                    <h2 class="active-name text-muted" style="font-size: 26px; font-weight: 800; line-height: 1.1; margin: 0;">No Subject Selected</h2>
-                    <span class="empty-hint" style="font-size: 13px; color: #94a3b8;">Type a name below or press <strong>Alt+N</strong> for walk-in registration</span>
-                </div>
-            </div>
-            <div class="active-qr-box" onclick="openQrModal()" title="Click to enlarge Walk-Up Registration QR Code" style="display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(15, 23, 42, 0.85); border: 1px solid #334155; border-radius: 8px; padding: 6px 8px; cursor: pointer; flex-shrink: 0; width: 124px;">
-                <img src="/static/img/registration_qr.png" alt="Register QR" class="active-qr-img" style="width: 110px; height: 110px; max-width: 110px; max-height: 110px; background: #ffffff; border-radius: 6px; padding: 3px; display: block;">
-                <span class="active-qr-label" style="font-size: 10px; font-weight: 700; color: #38bdf8; margin-top: 4px; text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap;">📱 Scan to Register</span>
-            </div>
-        `;
-        return;
-    }
-
-    activeCard.classList.add("active-selected");
-    activeCard.style.display = "flex";
-    activeCard.style.justifyContent = "space-between";
-    activeCard.style.alignItems = "center";
-    activeCard.style.padding = "10px 18px";
-    activeCard.style.minHeight = "80px";
-    activeCard.style.gap = "16px";
-    activeCard.innerHTML = `
-        <div class="active-left-col" style="flex: 1; display: flex; flex-direction: column; gap: 3px; min-width: 0;">
-            <div class="active-header-row" style="display: flex; align-items: center; gap: 10px;">
-                <span class="active-tag" style="font-size: 10px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase;">CURRENT ACTIVE SUBJECT</span>
-                <span class="active-id-badge" style="padding: 1px 7px; font-size: 11px;">ID: ${attendee.id}</span>
-            </div>
-            <div class="active-name-row" style="display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;">
-                <h2 class="active-name" style="font-size: 26px; font-weight: 800; color: #ffffff; line-height: 1.1; margin: 0;">${escapeHtml(attendee.first_name)} ${escapeHtml(attendee.last_name)}</h2>
-                <div class="active-details" style="font-size: 14px; color: #cbd5e1; margin: 0;">
-                    ${attendee.title ? `<span class="active-title">${escapeHtml(attendee.title)}</span>` : ''}
-                    ${attendee.organization ? `<span class="active-org">&bull; ${escapeHtml(attendee.organization)}</span>` : ''}
-                </div>
-            </div>
-            <div class="active-meta-row" style="display: flex; align-items: center; gap: 14px; font-size: 12px; color: #94a3b8; flex-wrap: wrap;">
-                <span class="active-email">✉️ ${escapeHtml(attendee.email)}</span>
-                ${attendee.phone ? `<span class="active-phone">📞 ${escapeHtml(attendee.phone)}</span>` : ''}
-                ${attendee.zenfolio_gallery_url ? `
-                <span class="gallery-link-group" style="display: inline-flex; align-items: center; gap: 4px;">
-                    <a href="${attendee.zenfolio_gallery_url}" target="_blank" class="active-gallery-link">🔗 Gallery</a>
-                    <button class="btn-copy-url" onclick="copyGalleryUrl('${attendee.zenfolio_gallery_url}')" title="Copy gallery link">📋 Copy</button>
-                </span>` : ''}
-                <div class="active-actions-inline" style="display: inline-flex; align-items: center; gap: 6px; margin-left: auto;">
-                    ${attendee.zenfolio_gallery_url ? `
-                    <button class="btn btn-xs btn-secondary" onclick="resendEmail(${attendee.id})" title="Manually re-send gallery notice email">
-                        ✉️ Resend
-                    </button>` : ''}
-                    <button class="btn btn-xs btn-warning" onclick="newSession(${attendee.id})" title="Outfit change / session 2">
-                        👔 Outfit #2
-                    </button>
-                    <button class="btn btn-xs btn-outline" onclick="clearActive()" title="Clear active subject">
-                        ✕ Clear
-                    </button>
-                </div>
-            </div>
-        </div>
-        <div class="active-qr-box" onclick="openQrModal()" title="Click to enlarge Walk-Up Registration QR Code" style="display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(15, 23, 42, 0.85); border: 1px solid #334155; border-radius: 8px; padding: 6px 8px; cursor: pointer; flex-shrink: 0; width: 124px;">
-            <img src="/static/img/registration_qr.png" alt="Register QR" class="active-qr-img" style="width: 110px; height: 110px; max-width: 110px; max-height: 110px; background: #ffffff; border-radius: 6px; padding: 3px; display: block;">
-            <span class="active-qr-label" style="font-size: 10px; font-weight: 700; color: #38bdf8; margin-top: 4px; text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap;">📱 Scan to Register</span>
-        </div>
-    `;
-}
-
-// --- Walk-In Modal ---
-function openWalkInModal() {
-    walkinModal.classList.add("active");
-    document.getElementById("w-first").value = "";
-    document.getElementById("w-last").value = "";
-    document.getElementById("w-email").value = "";
-    document.getElementById("w-org").value = "";
-    document.getElementById("w-title").value = "";
-    document.getElementById("w-phone").value = "";
-    setTimeout(() => document.getElementById("w-first").focus(), 100);
-}
-
-function closeWalkInModal() {
-    walkinModal.classList.remove("active");
-    searchInput.focus();
-}
-
-function openQrModal() {
-    const qrModal = document.getElementById("qr-modal");
-    if (qrModal) {
-        qrModal.style.display = "flex";
-        qrModal.classList.add("active");
-    }
-}
-
-function closeQrModal() {
-    const qrModal = document.getElementById("qr-modal");
-    if (qrModal) {
-        qrModal.style.display = "none";
-        qrModal.classList.remove("active");
-    }
-}
-
-async function submitWalkIn(event) {
-    event.preventDefault();
-    const payload = {
-        first_name: document.getElementById("w-first").value,
-        last_name: document.getElementById("w-last").value,
-        email: document.getElementById("w-email").value,
-        organization: document.getElementById("w-org").value,
-        title: document.getElementById("w-title").value,
-        phone: document.getElementById("w-phone").value
-    };
-
-    try {
-        const resp = await fetch("/api/walkin", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-        });
-        const data = await resp.json();
-        if (data.status === "success") {
-            closeWalkInModal();
-            selectAttendee(data.attendee.id);
-            fetchSearch("");
-            showToast(`Registered & Active: ${data.attendee.first_name} ${data.attendee.last_name}`, "success");
-        }
-    } catch (e) {
-        showToast("Error saving walk-in attendee", "error");
-    }
-}
-
-// --- Google Forms Sync ---
-async function syncGoogle() {
-    btnSync.disabled = true;
-    btnSync.innerHTML = `<span class="btn-icon">⏳</span> Syncing...`;
-    try {
-        const resp = await fetch("/api/sync", { method: "POST" });
-        const data = await resp.json();
-        showToast(data.message, data.status === "success" ? "success" : "error");
-        updateStats(data.stats);
-        fetchSearch(searchInput.value);
-    } catch (e) {
-        showToast("Failed to sync Google Sheet", "error");
     } finally {
-        btnSync.disabled = false;
-        btnSync.innerHTML = `<span class="btn-icon">🔄</span> Sync Form`;
+        pollInFlight = false;
     }
 }
 
-// --- Outbox & Queue ---
-async function refreshOutbox() {
-    try {
-        const resp = await fetch("/api/outbox");
-        const data = await resp.json();
-        renderQueueList(data.recent);
-    } catch (e) {
-        console.error(e);
+function renderState(state) {
+    renderTopBar(state);
+    renderPauseBanner(state);
+    renderLatestKeeper(state);
+    renderQueueList(state);
+}
+
+function formatEta(seconds) {
+    const s = Math.max(0, Math.round(seconds || 0));
+    if (s === 0) return "ETA: Idle";
+    const mins = Math.floor(s / 60);
+    const rem = s % 60;
+    if (mins === 0) return `ETA: ${rem}s`;
+    return `ETA: ${mins}m ${String(rem).padStart(2, "0")}s`;
+}
+
+function renderTopBar(state) {
+    const booth = state.booth_state || {};
+    const printer = state.printer || {};
+    const zf = state.zenfolio_summary || {};
+    const counts = zf.counts || {};
+
+    printerStatusPill.className = "status-pill";
+    const pState = (printer.state || printer.status || "idle").toLowerCase();
+    if (booth.queue_paused) {
+        printerStatusPill.classList.add("paused");
+        printerStatusPill.textContent = printer.dry_run ? "PAUSED (DRY RUN)" : "PAUSED";
+    } else if (pState === "printing") {
+        printerStatusPill.classList.add("printing");
+        printerStatusPill.textContent = printer.dry_run ? "PRINTING (DRY RUN)" : "PRINTING";
+    } else if (pState === "error" || pState === "offline") {
+        printerStatusPill.classList.add("error");
+        printerStatusPill.textContent = pState.toUpperCase();
+    } else if (printer.dry_run || pState === "dry_run") {
+        printerStatusPill.classList.add("dry-run");
+        printerStatusPill.textContent = "READY (DRY RUN)";
+    } else {
+        printerStatusPill.textContent = "PRINTER READY";
+    }
+
+    queueEtaPill.textContent = formatEta(state.queue_eta_seconds);
+
+    const trayCap = printer.tray_capacity || 18;
+    const ribbonCap = printer.ribbon_capacity || 54;
+    const trayRem = booth.tray_remaining ?? 0;
+    const ribbonRem = booth.ribbon_remaining ?? 0;
+
+    trayCountEl.textContent = `${trayRem}/${trayCap}`;
+    trayCard.classList.toggle("empty", trayRem <= 0);
+    trayCard.classList.toggle("low", trayRem > 0 && trayRem <= 3);
+
+    ribbonCountEl.textContent = `${ribbonRem}/${ribbonCap}`;
+    ribbonCard.classList.toggle("empty", ribbonRem <= 0);
+    ribbonCard.classList.toggle("low", ribbonRem > 0 && ribbonRem <= 6);
+
+    totalPrintedEl.textContent = String(booth.total_prints_tonight ?? 0);
+
+    if (booth.queue_paused) {
+        btnPauseResume.className = "btn btn-lg btn-success";
+        btnPauseResume.textContent = "▶ Resume Queue";
+    } else {
+        btnPauseResume.className = "btn btn-lg btn-warning";
+        btnPauseResume.textContent = "⏸ Pause Queue";
+    }
+
+    const uploaded = counts.uploaded || 0;
+    const pending = (counts.pending || 0) + (counts.uploading || 0);
+    const failed = counts.failed || 0;
+    zfUploadedEl.textContent = `${uploaded} Synced`;
+    zfPendingEl.textContent = `${pending} Pending`;
+    zfFailedEl.textContent = `${failed} Failed`;
+    zfFailedEl.classList.toggle("hidden", failed === 0);
+    btnZfRetry.classList.toggle("hidden", failed === 0);
+
+    const zfEnabled = Boolean(booth.zenfolio_enabled);
+    if (!zfEnabled) {
+        btnZfToggle.textContent = "☁ Sync: OFF";
+        btnZfToggle.className = "btn btn-md btn-secondary";
+    } else if (zf.state === "offline_backoff") {
+        btnZfToggle.textContent = "☁ Sync: OFFLINE";
+        btnZfToggle.className = "btn btn-md btn-warning";
+    } else if (zf.state === "auth_error" || zf.state === "not_configured") {
+        btnZfToggle.textContent = "☁ Sync: AUTH";
+        btnZfToggle.className = "btn btn-md btn-danger";
+    } else {
+        btnZfToggle.textContent = "☁ Sync: ON";
+        btnZfToggle.className = "btn btn-md btn-success";
     }
 }
 
-function renderQueueList(deliveries) {
-    if (!deliveries || deliveries.length === 0) {
-        queueList.innerHTML = `<div style="padding: 20px; text-align: center; color: #64748b; font-size: 13px;">No deliveries yet.</div>`;
+function renderPauseBanner(state) {
+    const booth = state.booth_state || {};
+    const printer = state.printer || {};
+    const overlays = state.overlays || {};
+    const overlayWarnings = overlays.warnings || [];
+    const reason = booth.pause_reason || "";
+    const trayEmpty = (booth.tray_remaining ?? 0) <= 0 || reason === "tray_empty" || reason === "tray_and_ribbon_empty";
+    const ribbonEmpty = (booth.ribbon_remaining ?? 0) <= 0 || reason === "ribbon_empty" || reason === "tray_and_ribbon_empty";
+
+    if (!booth.queue_paused && !trayEmpty && !ribbonEmpty) {
+        if (printer.borderless_warning) {
+            pauseBanner.classList.remove("hidden", "alert-critical");
+            pauseBannerIcon.textContent = "⚠️";
+            pauseBannerTitle.textContent = "WINDOWS BORDERLESS SETTING WARNING";
+            pauseBannerSub.textContent = printer.borderless_warning;
+            pauseBannerActions.innerHTML = "";
+        } else if (overlayWarnings.length > 0) {
+            pauseBanner.classList.remove("hidden", "alert-critical");
+            pauseBannerIcon.textContent = "🖼️";
+            pauseBannerTitle.textContent = "OVERLAY CONFIGURATION NOTICE";
+            pauseBannerSub.textContent = overlayWarnings.join(" | ");
+            pauseBannerActions.innerHTML = "";
+        } else {
+            pauseBanner.classList.add("hidden");
+        }
         return;
     }
 
-    queueList.innerHTML = deliveries.map(d => {
-        let statusBadge = `<span class="badge badge-success">✅ ${d.total_photos} photo${d.total_photos > 1 ? 's' : ''}</span>`;
-        if (d.failed_count > 0) {
-            statusBadge = `<span class="badge badge-danger" title="${d.failed_count} failed delivery attempts">⚠️ ${d.failed_count} Failed</span>`;
-        } else if (d.pending_count > 0) {
-            statusBadge = `<span class="badge badge-warning">⏳ ${d.pending_count} Pending</span>`;
-        }
+    pauseBanner.classList.remove("hidden");
+    pauseBannerActions.innerHTML = "";
 
-        // Format timestamp cleanly
-        let timeStr = "";
-        const ts = d.latest_delivered_at || d.latest_created_at;
-        if (ts) {
-            try {
-                const dt = new Date(ts.replace(" ", "T"));
-                timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-            } catch (e) {
-                timeStr = ts.substring(11, 16);
-            }
+    if (trayEmpty || ribbonEmpty) {
+        pauseBanner.classList.add("alert-critical");
+        pauseBannerIcon.textContent = "🛑";
+        if (trayEmpty && ribbonEmpty) {
+            pauseBannerTitle.textContent = "RELOAD PAPER TRAY & SWAP INK RIBBON";
+            pauseBannerSub.textContent = "Both paper tray and ink ribbon are at 0. Replace both to auto-resume printing.";
+        } else if (trayEmpty) {
+            pauseBannerTitle.textContent = "RELOAD PAPER TRAY";
+            pauseBannerSub.textContent = "Paper tray hit 0/18. Insert fresh 18-sheet RP-108 cassette, then click Reloaded.";
+        } else {
+            pauseBannerTitle.textContent = "SWAP INK RIBBON";
+            pauseBannerSub.textContent = "Ink ribbon hit 0/54. Install new RP-108 ink cassette, then click Swapped.";
         }
+        if (trayEmpty) {
+            const btn = document.createElement("button");
+            btn.className = "btn btn-lg btn-success";
+            btn.textContent = `📄 Reloaded Tray (+${printer.tray_capacity || 18})`;
+            btn.onclick = reloadTray;
+            pauseBannerActions.appendChild(btn);
+        }
+        if (ribbonEmpty) {
+            const btn = document.createElement("button");
+            btn.className = "btn btn-lg btn-success";
+            btn.textContent = `🎞 Swapped Ribbon (+${printer.ribbon_capacity || 54})`;
+            btn.onclick = swapRibbon;
+            pauseBannerActions.appendChild(btn);
+        }
+    } else if (reason === "printer_error") {
+        pauseBanner.classList.add("alert-critical");
+        pauseBannerIcon.textContent = "⚠️";
+        pauseBannerTitle.textContent = "PRINTER ERROR — QUEUE PAUSED";
+        pauseBannerSub.textContent = printer.last_error || "Check Canon SELPHY CP1500 USB-C cable, power, or paper jam.";
+        const btn = document.createElement("button");
+        btn.className = "btn btn-lg btn-success";
+        btn.textContent = "▶ Resume Printing";
+        btn.onclick = resumeQueue;
+        pauseBannerActions.appendChild(btn);
+    } else {
+        pauseBanner.classList.remove("alert-critical");
+        pauseBannerIcon.textContent = "⏸";
+        pauseBannerTitle.textContent = "PRINT QUEUE PAUSED";
+        pauseBannerSub.textContent = "New jobs can still be queued; printing will start when you resume.";
+        const btn = document.createElement("button");
+        btn.className = "btn btn-lg btn-success";
+        btn.textContent = "▶ Resume Queue";
+        btn.onclick = resumeQueue;
+        pauseBannerActions.appendChild(btn);
+    }
+}
 
-        // Build individual photo status chips
-        const photoChips = (d.photos || []).map(p => {
-            let chipClass = "chip-sent";
-            let chipIcon = "✓";
-            if (p.status === "FAILED") {
-                chipClass = "chip-failed";
-                chipIcon = "✕";
-            } else if (p.status === "QUEUED" || p.status === "UPLOADED") {
-                chipClass = "chip-pending";
-                chipIcon = "⏳";
-            }
-            const fname = p.export_filename || p.raw_filename || "Photo";
-            const tooltip = p.error_message ? `title="${escapeHtml(p.error_message)}"` : `title="Status: ${p.status}"`;
-            return `<span class="photo-chip ${chipClass}" ${tooltip}>${chipIcon} ${escapeHtml(fname)}</span>`;
-        }).join("");
+function selectPendingKeeper(jobId) {
+    selectedPendingJobId = jobId;
+    if (latestState) renderLatestKeeper(latestState);
+}
+
+function stepPendingSelection(delta) {
+    const pendingJobs = latestState?.pending_copies_jobs || [];
+    if (pendingJobs.length <= 1) return;
+    const idx = pendingJobs.findIndex((j) => j.id === selectedPendingJobId);
+    const cur = idx >= 0 ? idx : 0;
+    const next = (cur + delta + pendingJobs.length) % pendingJobs.length;
+    selectPendingKeeper(pendingJobs[next].id);
+}
+
+function renderPendingFilmstrip(pendingJobs) {
+    if (!pendingJobs || pendingJobs.length === 0) {
+        pendingFilmstrip.classList.add("hidden");
+        pendingFilmstrip.classList.remove("multi-burst");
+        burstBar.classList.add("hidden");
+        return;
+    }
+
+    pendingFilmstrip.classList.remove("hidden");
+    pendingFilmstrip.classList.toggle("multi-burst", pendingJobs.length > 1);
+
+    pendingFilmstrip.innerHTML = pendingJobs.map((job) => {
+        const isSel = job.id === selectedPendingJobId;
+        const jobNum = `#${String(job.job_number).padStart(4, "0")}`;
+        const ori = job.orientation === "portrait" ? "V" : "H";
+        const thumbSrc = `/api/jobs/${job.id}/preview?type=framed&v=${encodeURIComponent(job.updated_at || job.id)}`;
+        return `
+            <button
+                type="button"
+                class="filmstrip-tile ${isSel ? "selected" : ""}"
+                onclick="selectPendingKeeper(${job.id})"
+                title="Select ${jobNum} (${job.orientation}) to print"
+            >
+                <img src="${thumbSrc}" alt="${jobNum}">
+                <span class="filmstrip-badge"><span>${jobNum}</span><span>${ori}</span></span>
+            </button>
+        `;
+    }).join("");
+
+    if (pendingJobs.length > 1) {
+        const othersCount = pendingJobs.length - 1;
+        burstBar.classList.remove("hidden");
+        burstCheckboxText.textContent = `Also upload other ${othersCount} waiting keeper${othersCount > 1 ? "s" : ""} to Zenfolio (0 prints)`;
+        allDigitalCount.textContent = String(pendingJobs.length);
+    } else {
+        burstBar.classList.add("hidden");
+    }
+}
+
+function renderLatestKeeper(state) {
+    const pendingJobs = state.pending_copies_jobs || [];
+    const allJobs = state.jobs || [];
+
+    // Audio chime when a brand new keeper arrives
+    const maxPendingId = pendingJobs.reduce((acc, j) => Math.max(acc, j.id), 0);
+    if (maxPendingId > lastSeenMaxPendingId) {
+        if (lastSeenMaxPendingId > 0 || pendingJobs.length > 0) {
+            playChime();
+        }
+        lastSeenMaxPendingId = maxPendingId;
+    }
+
+    let targetJob = null;
+    let mode = null;
+
+    if (pendingJobs.length > 0) {
+        const match = pendingJobs.find((j) => j.id === selectedPendingJobId);
+        targetJob = match || pendingJobs[0];
+        selectedPendingJobId = targetJob.id;
+        mode = "pending";
+    } else {
+        selectedPendingJobId = null;
+        if (allJobs.length > 0) {
+            targetJob = allJobs[0];
+            mode = "recent";
+        }
+    }
+
+    renderPendingFilmstrip(pendingJobs);
+
+    if (!targetJob) {
+        currentKeeperId = null;
+        currentKeeperMode = null;
+        keeperJobBadge.classList.add("hidden");
+        keeperOrientBadge.classList.add("hidden");
+        keeperWaitingBadge.classList.add("hidden");
+        keeperStatusNote.textContent = "Waiting for export...";
+        keeperEmpty.classList.remove("hidden");
+        keeperPreviewImg.classList.add("hidden");
+        setPendingControlsEnabled(false, null);
+        return;
+    }
+
+    const jobChanged = currentKeeperId !== targetJob.id;
+    currentKeeperId = targetJob.id;
+    currentKeeperMode = mode;
+
+    keeperEmpty.classList.add("hidden");
+    keeperPreviewImg.classList.remove("hidden");
+    const desiredSrc = `/api/jobs/${targetJob.id}/preview?type=framed&v=${encodeURIComponent(targetJob.updated_at || targetJob.id)}`;
+    if (keeperPreviewImg.dataset.jobSrc !== desiredSrc) {
+        keeperPreviewImg.dataset.jobSrc = desiredSrc;
+        keeperPreviewImg.src = desiredSrc;
+    }
+
+    keeperJobBadge.classList.remove("hidden");
+    keeperJobBadge.textContent = `#${String(targetJob.job_number).padStart(4, "0")}`;
+
+    keeperOrientBadge.classList.remove("hidden");
+    keeperOrientBadge.textContent = targetJob.orientation === "portrait" ? "2:3 PORTRAIT" : "3:2 LANDSCAPE";
+
+    if (pendingJobs.length > 1) {
+        const idx = pendingJobs.findIndex((j) => j.id === targetJob.id) + 1;
+        keeperWaitingBadge.classList.remove("hidden");
+        keeperWaitingBadge.textContent = `${idx} of ${pendingJobs.length} waiting`;
+    } else {
+        keeperWaitingBadge.classList.add("hidden");
+    }
+
+    if (mode === "pending") {
+        keeperStatusNote.textContent = pendingJobs.length > 1
+            ? "Pick photo (←/→) then tap 1-6 to print"
+            : "Tap 1-6 (or press keys 1-6) to print";
+        keeperStatusNote.style.color = "#fcd34d";
+    } else {
+        keeperStatusNote.textContent = formatPrintStatusLabel(targetJob);
+        keeperStatusNote.style.color = "#34d399";
+    }
+
+    if (jobChanged || (document.activeElement !== keeperLabelInput && labelDirtyForJobId !== targetJob.id)) {
+        keeperLabelInput.value = targetJob.label || "";
+        if (jobChanged) labelDirtyForJobId = null;
+    }
+
+    setPendingControlsEnabled(mode === "pending", targetJob);
+}
+
+function setPendingControlsEnabled(isPending, job) {
+    const copyBtns = copiesGrid.querySelectorAll(".btn-copy");
+    copyBtns.forEach((btn) => {
+        btn.disabled = !isPending;
+    });
+    btnDigitalOnly.disabled = !isPending;
+    btnDiscardKeeper.disabled = !isPending;
+    keeperLabelInput.disabled = !job;
+    btnSaveLabel.disabled = !job;
+
+    if (!job || isPending) {
+        btnDigitalOnly.classList.remove("hidden");
+        btnDiscardKeeper.classList.remove("hidden");
+        btnReprintLatest.classList.add("hidden");
+    } else {
+        btnDigitalOnly.classList.add("hidden");
+        btnDiscardKeeper.classList.add("hidden");
+        btnReprintLatest.classList.remove("hidden");
+    }
+}
+
+function formatPrintStatusLabel(job) {
+    const st = job.print_status;
+    if (st === "pending_copies") return "Awaiting print count";
+    if (st === "printing") return `Printing ${Math.min(job.copies_printed + 1, job.copies_requested)} of ${job.copies_requested}`;
+    if (st === "queued") return `Queued (${job.copies_printed}/${job.copies_requested})`;
+    if (st === "paused") return `Paused (${job.copies_printed}/${job.copies_requested})`;
+    if (st === "completed") {
+        return job.copies_requested === 0
+            ? "Digital Only (0 prints)"
+            : `Printed ${job.copies_printed}/${job.copies_requested}`;
+    }
+    if (st === "cancelled") return `Cancelled (${job.copies_printed} printed)`;
+    if (st === "failed") return `Failed (${job.copies_printed}/${job.copies_requested})`;
+    return st;
+}
+
+// --- Right Panel Queue Filter ---
+function setQueueFilter(filter) {
+    queueFilter = filter;
+    localStorage.setItem("ppbQueueFilter", filter);
+    updateQueueFilterUI();
+    if (latestState) renderQueueList(latestState);
+}
+
+function updateQueueFilterUI() {
+    ["all", "print", "digital"].forEach((key) => {
+        const el = document.getElementById(`qfilter-${key}`);
+        if (el) el.classList.toggle("active", queueFilter === key);
+    });
+}
+
+function renderQueueList(state) {
+    const allJobs = state.jobs || [];
+    const activeCount = allJobs.filter((j) => ["pending_copies", "queued", "printing", "paused"].includes(j.print_status)).length;
+
+    const filtered = allJobs.filter((job) => {
+        if (queueFilter === "print") {
+            return job.copies_requested > 0 || ["pending_copies", "queued", "printing", "paused"].includes(job.print_status);
+        }
+        if (queueFilter === "digital") {
+            return job.copies_requested === 0 && job.print_status === "completed";
+        }
+        return true;
+    });
+
+    queueSummaryEl.textContent = `${activeCount} active • ${filtered.length} shown`;
+
+    if (filtered.length === 0) {
+        queueListEl.innerHTML = `<div class="queue-empty">No matching jobs in this view.</div>`;
+        return;
+    }
+
+    queueListEl.innerHTML = filtered.map((job) => {
+        const jobNum = `#${String(job.job_number).padStart(4, "0")}`;
+        const displayTitle = job.label ? `${jobNum} — ${escapeHtml(job.label)}` : `${jobNum} — ${escapeHtml(job.filename)}`;
+        const thumbUrl = `/api/jobs/${job.id}/preview?type=framed&v=${encodeURIComponent(job.updated_at || job.id)}`;
+
+        let cardClass = "queue-card";
+        if (job.print_status === "printing") cardClass += " is-printing";
+        else if (job.print_status === "pending_copies") cardClass += " is-pending-copies";
+        else if (job.print_status === "failed") cardClass += " is-failed";
+
+        let pBadgeClass = "q-completed";
+        if (job.print_status === "printing") pBadgeClass = "q-printing";
+        else if (job.print_status === "queued") pBadgeClass = "q-queued";
+        else if (job.print_status === "paused" || job.print_status === "pending_copies") pBadgeClass = "q-paused";
+        else if (job.print_status === "failed") pBadgeClass = "q-failed";
+        else if (job.print_status === "cancelled") pBadgeClass = "q-cancelled";
+
+        const zfStatus = job.zenfolio_status || "skipped";
+        const zfLabelMap = {
+            uploaded: "☁ Synced",
+            uploading: "☁ Uploading...",
+            pending: "☁ Queued",
+            failed: "☁ Sync Failed",
+            skipped: job.print_status === "pending_copies" ? "Awaiting Confirm" : "Skipped",
+        };
+        const zfText = zfLabelMap[zfStatus] || zfStatus;
+
+        const pct = job.copies_requested > 0
+            ? Math.min(100, Math.round((job.copies_printed / job.copies_requested) * 100))
+            : 100;
+
+        const showProgress = job.copies_requested > 0 && ["printing", "queued", "paused"].includes(job.print_status);
+        const canCancel = ["pending_copies", "queued", "printing", "paused"].includes(job.print_status);
+        const canReprint = job.print_status !== "pending_copies";
 
         return `
-            <div class="queue-item">
-                <div class="queue-header">
-                    <div class="queue-name-group">
-                        <span class="queue-att-id">#${d.attendee_id}</span>
-                        <span class="queue-name">${escapeHtml(d.first_name)} ${escapeHtml(d.last_name)}</span>
-                    </div>
-                    <div style="display: flex; gap: 6px; align-items: center;">
-                        ${statusBadge}
-                        <span class="queue-time">${timeStr}</span>
-                    </div>
+            <div class="${cardClass}">
+                <div class="queue-thumb-box" onclick="${job.print_status === "pending_copies" ? `selectPendingKeeper(${job.id})` : `previewJobInToast(${job.job_number})`}">
+                    <img class="queue-thumb" src="${thumbUrl}" alt="${jobNum}" loading="lazy">
                 </div>
-                
-                <div class="queue-photos-row">
-                    ${photoChips}
+                <div class="queue-card-body">
+                    <div class="queue-card-top">
+                        <div class="queue-card-title" title="${escapeHtml(job.filename)}">${displayTitle}</div>
+                        <div class="queue-card-time">${formatShortTime(job.created_at)}</div>
+                    </div>
+                    <div class="queue-badges">
+                        <span class="q-badge ${pBadgeClass}">${escapeHtml(formatPrintStatusLabel(job))}</span>
+                        <span class="zf-badge zf-badge-${escapeHtml(zfStatus)}" title="${escapeHtml(job.zenfolio_error || '')}">${escapeHtml(zfText)}</span>
+                    </div>
+                    ${showProgress ? `
+                        <div class="queue-progress-track">
+                            <div class="queue-progress-fill" style="width: ${pct}%"></div>
+                        </div>` : ""}
                 </div>
-
-                <div class="queue-footer-row">
-                    <span class="queue-email" title="${escapeHtml(d.email)}">✉️ ${escapeHtml(d.email)}</span>
-                    ${d.zenfolio_gallery_url ? `<a href="${d.zenfolio_gallery_url}" target="_blank" class="queue-gallery-link">🔗 Gallery</a>` : ''}
-                    ${d.failed_count > 0 ? `<button class="btn-retry-inline" onclick="resendEmail(${d.attendee_id})">↻ Retry</button>` : ''}
+                <div class="queue-card-actions">
+                    ${canReprint ? `<button class="btn btn-sm btn-primary" onclick="reprintJob(${job.id})">+1 Copy</button>` : ""}
+                    ${canCancel ? `<button class="btn btn-sm btn-danger" onclick="cancelJob(${job.id})">Cancel</button>` : ""}
                 </div>
             </div>
         `;
     }).join("");
 }
 
-let lastTotalAttendees = 0;
+// --- API Actions ---
+async function apiPost(url, body = null) {
+    const opts = { method: "POST" };
+    if (body !== null) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+        throw new Error(data.detail || `Request failed (${resp.status})`);
+    }
+    return data;
+}
 
-// --- Status Poller ---
-async function pollStatus() {
+async function confirmSelectedKeeper(copies) {
+    if (!currentKeeperId) return;
+    const primaryJobId = currentKeeperId;
+    const label = keeperLabelInput.value.trim();
+    const pendingJobs = latestState?.pending_copies_jobs || [];
+    const otherPendingIds = pendingJobs.filter((j) => j.id !== primaryJobId).map((j) => j.id);
+
     try {
-        const resp = await fetch("/api/active");
-        const data = await resp.json();
-        updateStats(data.stats);
-
-        // If new attendees synced, auto-refresh search roster
-        if (data.stats && data.stats.total_attendees !== lastTotalAttendees) {
-            lastTotalAttendees = data.stats.total_attendees;
-            fetchSearch(searchInput.value);
-        }
-
-        if (data.active) {
-            if (activeAttendeeId !== data.active.id) {
-                activeAttendeeId = data.active.id;
-                renderActiveCard(data.active);
-            }
+        if (otherPendingIds.length > 0 && burstUploadOthers) {
+            await apiPost("/api/jobs/confirm-batch", {
+                primary_job_id: primaryJobId,
+                copies,
+                digital_only_job_ids: otherPendingIds,
+                label,
+            });
+            showToast(
+                copies === 0
+                    ? `Confirmed ${1 + otherPendingIds.length} Digital Only`
+                    : `Queued ${copies} print${copies > 1 ? "s" : ""} + ${otherPendingIds.length} Digital Only`,
+                "success"
+            );
         } else {
-            if (activeAttendeeId !== null) {
-                activeAttendeeId = null;
-                renderActiveCard(null);
-            }
+            await apiPost(`/api/jobs/${primaryJobId}/confirm`, { copies, label });
+            showToast(
+                copies === 0 ? "Confirmed Digital Only (Zenfolio queued)" : `Queued ${copies} print${copies > 1 ? "s" : ""}`,
+                "success"
+            );
         }
-        refreshOutbox();
-    } catch (e) {
-        // silent catch
+        labelDirtyForJobId = null;
+        selectedPendingJobId = null;
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
     }
 }
 
-function updateStats(stats) {
-    if (!stats) return;
-    const elTotal = document.getElementById("stat-total");
-    const elClients = document.getElementById("stat-clients");
-    const elPhotos = document.getElementById("stat-photos");
-    
-    if (elTotal) elTotal.textContent = stats.total_attendees || 0;
-    if (elClients) elClients.textContent = stats.clients_shot !== undefined ? stats.clients_shot : (stats.total_attendees || 0);
-    if (elPhotos) elPhotos.textContent = stats.total_photos || stats.sent_deliveries || 0;
+async function confirmAllPendingDigital() {
+    const label = keeperLabelInput.value.trim();
+    try {
+        const res = await apiPost("/api/jobs/confirm-all-digital", label ? { label } : {});
+        labelDirtyForJobId = null;
+        selectedPendingJobId = null;
+        showToast(`Queued ${res.count || 0} keeper(s) as Digital Only`, "success");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
 }
 
-// --- Toast Alerts ---
-function showToast(msg, type = "info") {
+async function discardKeeper() {
+    if (!currentKeeperId) return;
+    const jobId = currentKeeperId;
+    try {
+        await apiPost(`/api/jobs/${jobId}/discard`);
+        labelDirtyForJobId = null;
+        selectedPendingJobId = null;
+        showToast("Keeper discarded", "info");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function saveCurrentLabel() {
+    if (!currentKeeperId) return;
+    const label = keeperLabelInput.value.trim();
+    try {
+        const resp = await fetch(`/api/jobs/${currentKeeperId}/label`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ label }),
+        });
+        if (!resp.ok) throw new Error("Failed to save label");
+        labelDirtyForJobId = null;
+        showToast("Label saved", "success");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function reprintLatest() {
+    if (!currentKeeperId) return;
+    await reprintJob(currentKeeperId);
+}
+
+async function reprintJob(jobId) {
+    try {
+        await apiPost(`/api/jobs/${jobId}/reprint`, { copies: 1 });
+        showToast("Added +1 copy to print queue", "success");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function cancelJob(jobId) {
+    try {
+        await apiPost(`/api/jobs/${jobId}/cancel`);
+        showToast("Print job cancelled", "info");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function togglePauseResume() {
+    const isPaused = latestState?.booth_state?.queue_paused;
+    if (isPaused) {
+        await resumeQueue();
+    } else {
+        try {
+            await apiPost("/api/printer/pause");
+            showToast("Queue paused", "info");
+            await pollState();
+        } catch (err) {
+            showToast(err.message, "error");
+        }
+    }
+}
+
+async function resumeQueue() {
+    try {
+        await apiPost("/api/printer/resume");
+        showToast("Queue resumed", "success");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function reloadTray() {
+    try {
+        await apiPost("/api/consumables/reload-tray");
+        showToast("Paper tray reset to 18/18", "success");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function swapRibbon() {
+    try {
+        await apiPost("/api/consumables/swap-ribbon");
+        showToast("Ink ribbon reset to 54/54", "success");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function toggleZenfolioSync() {
+    const currentlyEnabled = Boolean(latestState?.booth_state?.zenfolio_enabled);
+    try {
+        await apiPost("/api/zenfolio/toggle", { enabled: !currentlyEnabled });
+        showToast(`Zenfolio sync ${!currentlyEnabled ? "enabled" : "paused"}`, "info");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function retryZenfolioFailed() {
+    try {
+        const res = await apiPost("/api/zenfolio/retry-failed");
+        showToast(`Retrying ${res.requeued || 0} failed upload(s)`, "info");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+// --- Consumables Modal ---
+function openConsumablesModal() {
+    const booth = latestState?.booth_state || {};
+    document.getElementById("input-tray-manual").value = booth.tray_remaining ?? 18;
+    document.getElementById("input-ribbon-manual").value = booth.ribbon_remaining ?? 54;
+    document.getElementById("consumables-modal").classList.remove("hidden");
+}
+
+function closeConsumablesModal() {
+    document.getElementById("consumables-modal").classList.add("hidden");
+}
+
+async function saveManualConsumables() {
+    const tray = parseInt(document.getElementById("input-tray-manual").value, 10);
+    const ribbon = parseInt(document.getElementById("input-ribbon-manual").value, 10);
+    try {
+        await apiPost("/api/consumables/set", {
+            tray: Number.isNaN(tray) ? null : tray,
+            ribbon: Number.isNaN(ribbon) ? null : ribbon,
+        });
+        closeConsumablesModal();
+        showToast("Updated consumable counts", "success");
+        await pollState();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+function previewJobInToast(jobNumber) {
+    showToast(`Job #${String(jobNumber).padStart(4, "0")}`, "info");
+}
+
+// --- Helpers ---
+function formatShortTime(isoStr) {
+    if (!isoStr) return "";
+    try {
+        const normalized = isoStr.includes("T") ? isoStr : isoStr.replace(" ", "T") + "Z";
+        const dt = new Date(normalized);
+        return dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    } catch (_) {
+        return "";
+    }
+}
+
+function showToast(message, type = "info") {
     const container = document.getElementById("toast-container");
-    const toast = document.createElement("div");
-    toast.className = `toast toast-${type}`;
-    toast.textContent = msg;
-    container.appendChild(toast);
-    setTimeout(() => toast.remove(), 3500);
+    const el = document.createElement("div");
+    el.className = `toast toast-${type}`;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => el.remove(), 3000);
 }
 
-function escapeHtml(text) {
-    if (!text) return "";
-    return String(text).replace(/[&<>"']/g, function (m) {
-        return {
-            "&": "&amp;",
-            "<": "&lt;",
-            ">": "&gt;",
-            '"': "&quot;",
-            "'": "&#039;"
-        }[m];
-    });
+function escapeHtml(value) {
+    if (value === null || value === undefined) return "";
+    return String(value).replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#039;",
+    }[ch]));
 }

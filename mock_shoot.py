@@ -1,158 +1,154 @@
 """
-Comprehensive Mock Shoot Simulation Suite
-Covers all 4 core conference workflows:
-1. Intake Simulation (10 diverse attendees with Google Form sync + walk-ins).
-2. Tether Ingest Simulation (3 raw .cr3 captures with debounced .xmp sidecar generation).
-3. Multi-Session Simulation (Day 1 vs Day 2 outfit change with session tracking).
-4. Delivery Simulation (Keeper JPEG export, Zenfolio gallery sync, and Gmail dispatch).
+Mock Shoot Simulator for Party Print Booth
+Generates realistic 3:2 landscape (and optional 2:3 portrait) sample JPEGs
+with Pillow and POSTs them as multipart uploads to /api/ingest-keeper.
 """
 
-import os
+import argparse
+import io
 import sys
 import time
-from pathlib import Path
+from datetime import datetime
+from typing import Tuple
 
-# Safe UTF-8 console output for Windows
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
 
-# Add project root to sys.path
-PROJECT_ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import config
-from src import db
-from src.google_forms_sync import forms_sync
-from src.xmp_generator import generate_xmp_sidecar
-from src.ingest_watcher import ingest_watcher
-from src.delivery_watcher import process_exported_photo
+PALETTES = [
+    ((22, 34, 62), (212, 175, 55), (245, 240, 225)),
+    ((58, 22, 36), (235, 198, 120), (252, 246, 238)),
+    ((18, 52, 45), (225, 188, 102), (244, 249, 246)),
+    ((42, 30, 68), (240, 200, 110), (248, 245, 255)),
+]
 
-def create_sample_jpeg(output_path: Path) -> None:
-    """Generates a minimal valid 1x1 JPEG image for simulation."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    jpeg_bytes = bytes([
-        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
-        0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43,
-        0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09,
-        0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
-        0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20,
-        0x24, 0x2E, 0x27, 0x20, 0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29,
-        0x2C, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1F, 0x27, 0x39, 0x3D, 0x38, 0x32,
-        0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01,
-        0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00,
-        0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-        0x09, 0x0A, 0x0B, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F,
-        0x00, 0xBF, 0x00, 0xFF, 0xD9
-    ])
-    with open(output_path, "wb") as f:
-        f.write(jpeg_bytes)
 
-def create_sample_cr3(output_path: Path) -> None:
-    """Generates a dummy raw capture file for simulation."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "wb") as f:
-        f.write(b"RAW_CR3_SIMULATED_BINARY_DATA_FOR_TESTING" * 100)
+def _load_font(size: int):
+    for candidate in ("arial.ttf", "segoeui.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
 
-def run_comprehensive_simulation():
-    print("=" * 70)
-    print("STARTING COMPREHENSIVE HEADSHOT BOOTH SIMULATION SUITE")
-    print("=" * 70)
 
-    # 1. Database Initialization
-    print("\n[Stage 1] Initializing SQLite with WAL Mode & 30s Concurrency Timeout...")
-    db.init_db()
-    print(f"  + Database active at: {config.database_path}")
+def build_sample_jpeg(index: int, portrait: bool = False) -> Tuple[bytes, int, int]:
+    """Generate a high-resolution 3:2 or 2:3 JPEG in memory."""
+    width, height = (1600, 2400) if portrait else (2400, 1600)
+    bg_color, accent_color, text_color = PALETTES[(index - 1) % len(PALETTES)]
 
-    # 2. Intake Simulation (10 Attendees with Phones)
-    print("\n[Stage 2] Simulating Attendee Intake (10 Sample Registrations)...")
-    sample_attendees_data = [
-        ("Sarah", "Connor", "sarah.connor@cyberdyne.org", "Cyberdyne Systems", "VP Security", "(555) 019-2834"),
-        ("Marcus", "Aurelius", "marcus@rome.gov", "Roman Empire", "Emperor", "555-018-9921"),
-        ("Elena", "Rostova", "elena.rostova@techcorp.io", "TechCorp", "Lead Architect", "+15550174432"),
-        ("David", "Kowalski", "dkowalski@quantum.com", "Quantum Dynamics", "Principal Engineer", "5550162299"),
-        ("Maya", "Lin", "maya.lin@designstudio.org", "Lin Architecture", "Principal Founder", ""),
-        ("James", "Holden", "holden@roci.space", "Rocinante Logistics", "Captain", "555-014-8833"),
-        ("Naomi", "Nagata", "naomi@belters.org", "Outer Planets Alliance", "Chief Engineer", ""),
-        ("Amos", "Burton", "amos@baltimore.net", "Burton Operations", "Mechanic", "555-012-7711"),
-        ("Chrisjen", "Avasarala", "avasarala@un.gov", "United Nations", "Secretary-General", "+15550119900"),
-        ("Alex", "Kamal", "alex.kamal@mcrn.mil", "Martian Congressional Navy", "Pilot", "")
-    ]
+    img = Image.new("RGB", (width, height), bg_color)
+    draw = ImageDraw.Draw(img)
 
-    registered_attendees = []
-    for first, last, email, org, title, phone in sample_attendees_data:
-        att = db.get_or_create_attendee(
-            first_name=first,
-            last_name=last,
-            email=email,
-            organization=org,
-            title=title,
-            phone=phone,
-            source="simulation"
-        )
-        registered_attendees.append(att)
-        print(f"  + Ingested #{att['id']}: {att['first_name']} {att['last_name']} ({att['organization']}) [Phone: {att['phone'] or 'N/A'}]")
+    cx, cy = width // 2, height // 2
+    for step, radius in enumerate((520, 380, 240), start=1):
+        shade = tuple(min(255, c + step * 14) for c in bg_color)
+        draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=shade)
 
-    print(f"  --> Total Registered Attendees in DB: {len(registered_attendees)}")
+    head_r = min(width, height) // 7
+    draw.ellipse((cx - head_r, cy - head_r - 120, cx + head_r, cy + head_r - 120), fill=accent_color)
+    draw.pieslice(
+        (cx - head_r * 2, cy + 40, cx + head_r * 2, cy + head_r * 4),
+        180,
+        360,
+        fill=accent_color,
+    )
 
-    # 3. Live Google Sheet Sync Check (with Cache-Buster)
-    print("\n[Stage 3] Testing Google Sheet Live Sync with Cache-Buster...")
-    synced, total, msg = forms_sync.fetch_and_sync()
-    print(f"  + Result: {msg} (Live Sheet Row Count: {total})")
+    margin = 40
+    draw.rectangle((margin, margin, width - margin, height - margin), outline=accent_color, width=6)
 
-    # 4. Active Subject Selection & State Machine
-    primary_subject = registered_attendees[0]
-    print(f"\n[Stage 4] Setting Active Subject to #{primary_subject['id']}: {primary_subject['first_name']} {primary_subject['last_name']}...")
-    db.set_active_attendee(primary_subject["id"])
-    active_now = db.get_active_attendee()
-    print(f"  + Active in State Machine: {active_now['first_name']} {active_now['last_name']} (ID: {active_now['id']})")
+    font_lg = _load_font(96)
+    font_sm = _load_font(48)
+    orient_label = "PORTRAIT 2:3" if portrait else "LANDSCAPE 3:2"
+    title = f"TEST KEEPER #{index:02d}"
+    subtitle = f"{orient_label}  |  {datetime.now().strftime('%H:%M:%S')}"
 
-    # 5. Tether Ingest Simulation (3 Raw .cr3 Captures + Debounced .xmp Generation)
-    print("\n[Stage 5] Simulating Tether Ingest (3 Canon R5 Mk II .cr3 Captures)...")
-    ingest_dir = config.tether_ingest_dir
-    ingest_dir.mkdir(parents=True, exist_ok=True)
+    draw.text((cx, int(height * 0.14)), title, fill=text_color, font=font_lg, anchor="mm")
+    draw.text((cx, int(height * 0.86)), subtitle, fill=text_color, font=font_sm, anchor="mm")
 
-    for i in range(1, 4):
-        raw_name = f"_RAW_{primary_subject['id']}_{i:03d}.cr3"
-        raw_path = ingest_dir / raw_name
-        create_sample_cr3(raw_path)
-        
-        # Generate companion XMP sidecar
-        xmp_path = raw_path.with_suffix(".xmp")
-        generate_xmp_sidecar(
-            xmp_path=xmp_path,
-            attendee=primary_subject,
-            photographer_name=config.gmail_config.get("sender_name", "Tanner Scholten Photography")
-        )
-        print(f"  + Capture #{i}: Created {raw_name} and sidecar {xmp_path.name} (IPTC: {primary_subject['email']})")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95, subsampling=0)
+    return buf.getvalue(), width, height
 
-    # 6. Multi-Session / Outfit Change Simulation
-    print(f"\n[Stage 6] Simulating Day 2 Outfit Change (Session #2) for #{primary_subject['id']}...")
-    session_2 = db.create_new_session_for_attendee(primary_subject["id"])
-    print(f"  + Created Session #{session_2} for Attendee #{primary_subject['id']}. Past session assets preserved.")
 
-    # 7. Keeper Export & Automated Delivery Pipeline
-    print(f"\n[Stage 7] Simulating Lightroom Keeper Export & Automated Delivery...")
-    mock_keeper = config.ready_to_deliver_dir / f"{primary_subject['id']}_Connor_Sarah_001.jpg"
-    create_sample_jpeg(mock_keeper)
-    print(f"  + Rendered Keeper JPEG: {mock_keeper.name}")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Simulate Lightroom exports to Party Print Booth.")
+    parser.add_argument("--url", default="http://localhost:8000", help="Base booth server URL")
+    parser.add_argument("--count", type=int, default=1, help="Number of keepers to send")
+    parser.add_argument("--portrait", action="store_true", help="Send portrait (2:3) images")
+    parser.add_argument("--mixed", action="store_true", help="Alternate landscape and portrait images")
+    parser.add_argument(
+        "--group-burst",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Simulate a group burst of N mixed landscape/portrait keepers sharing one label",
+    )
+    parser.add_argument(
+        "--digital-only",
+        action="store_true",
+        help="Send export_mode=digital_only (0 prints, direct Zenfolio upload)",
+    )
+    parser.add_argument("--label", default="", help="Optional group label")
+    parser.add_argument("--confirm", type=int, choices=range(0, 7), default=None, help="Auto-confirm 0-6 copies")
+    parser.add_argument("--delay", type=float, default=0.4, help="Delay in seconds between uploads")
+    args = parser.parse_args()
 
-    print(f"  + Triggering Zenfolio upload and Gmail SMTP dispatcher...")
-    success, msg = process_exported_photo(primary_subject["id"], mock_keeper)
-    print(f"  + Delivery Result: {'SUCCESS' if success else 'NOTICE'}: {msg}")
+    total_count = args.group_burst if args.group_burst > 0 else args.count
+    is_burst = args.group_burst > 0
+    mixed_mode = args.mixed or is_burst
+    export_mode = "digital_only" if args.digital_only else "hud_review"
+    group_label = args.label or ("Group Burst" if is_burst else "")
 
-    # 8. Summary Statistics
-    print("\n[Stage 8] Final System Ledger Statistics:")
-    stats = db.get_stats()
-    for k, v in stats.items():
-        print(f"  * {k}: {v}")
+    base_url = args.url.rstrip("/")
+    ingest_url = f"{base_url}/api/ingest-keeper"
 
-    print("\n" + "=" * 70)
-    print("ALL 4 STAGES TESTED SUCCESSFULLY!")
-    print("=" * 70)
+    for i in range(1, total_count + 1):
+        is_portrait = args.portrait or (mixed_mode and i % 2 == 0)
+        jpeg_bytes, w, h = build_sample_jpeg(i, portrait=is_portrait)
+        filename = f"MOCK_{'PORT' if is_portrait else 'LAND'}_{i:03d}.jpg"
+
+        data = {"export_mode": export_mode}
+        if group_label:
+            data["label"] = group_label if is_burst else (f"{group_label} #{i}" if total_count > 1 else group_label)
+
+        try:
+            resp = requests.post(
+                ingest_url,
+                files={"file": (filename, jpeg_bytes, "image/jpeg")},
+                data=data,
+                timeout=15,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            job_id = payload["job_id"]
+            job_number = payload["job_number"]
+            mode_note = " [digital_only]" if export_mode == "digital_only" else ""
+            print(f"[{i}/{total_count}] Ingested {filename} ({w}x{h}) -> Job #{job_number:04d} (id={job_id}){mode_note}")
+
+            if args.confirm is not None and export_mode != "digital_only":
+                c_resp = requests.post(
+                    f"{base_url}/api/jobs/{job_id}/confirm",
+                    json={"copies": args.confirm, "label": data.get("label")},
+                    timeout=10,
+                )
+                c_resp.raise_for_status()
+                print(f"    Confirmed {args.confirm} cop{'y' if args.confirm == 1 else 'ies'}")
+        except requests.RequestException as exc:
+            print(f"[{i}/{total_count}] ERROR posting to {ingest_url}: {exc}")
+            return 1
+
+        if i < total_count and args.delay > 0:
+            time.sleep(args.delay)
+
+    return 0
+
 
 if __name__ == "__main__":
-    run_comprehensive_simulation()
+    raise SystemExit(main())

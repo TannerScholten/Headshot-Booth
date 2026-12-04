@@ -1,101 +1,317 @@
+import copy
 import json
+import os
+import tempfile
+import threading
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "event_name": "Holiday Party Print Booth 2026",
+    "printer": {
+        "printer_name": "Canon SELPHY CP1500",
+        "dry_run": False,
+        "seconds_per_print": 41.0,
+        "tray_capacity": 18,
+        "ribbon_capacity": 54,
+    },
+    "compositor": {
+        "output_width": 1800,
+        "output_height": 1200,
+        "dpi": 300,
+        "jpeg_quality": 95,
+        "bleed_shrink_percent": 2.5,
+        "bleed_shrink_percent_portrait": None,
+        "overlay_path": "assets/overlay.png",
+        "overlay_portrait_path": "assets/overlay_portrait.png",
+    },
+    "overlay_branding": {
+        "title": "HOLIDAY PARTY 2026",
+        "subtitle": "",
+        "logo_path": "assets/logo.png",
+        "text_color": "#FFF8E7",
+        "accent_color": "#D4AF37",
+        "bottom_scrim": True,
+        "border_frame": True,
+    },
+    "zenfolio": {
+        "enabled": True,
+        "username": "your_zenfolio_username",
+        "password": "your_zenfolio_password",
+        "gallery_url": "https://www.zenfolio.com/telis/e/p143105713",
+        "gallery_id": 143105713,
+        "upload_variant": "framed",
+    },
+    "paths": {
+        "originals_dir": "shoot_folders/originals",
+        "framed_dir": "shoot_folders/framed",
+        "database_file": "data/booth.db",
+    },
+}
+
+VALID_UPLOAD_VARIANTS = ("framed", "original", "both")
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively merges override dict onto a deep copy of base."""
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 class Config:
+    """Thread-safe configuration loader for Party Print Booth.
+
+    Does not crash or create directories at import time if config.json is absent;
+    falls back cleanly to config.example.json or built-in defaults.
+    """
+
     def __init__(self, config_path: Optional[Path] = None):
-        self.config_file = config_path or (PROJECT_ROOT / "config.json")
+        self._explicit_path = config_path is not None
+        self.config_file: Path = Path(config_path) if config_path else (PROJECT_ROOT / "config.json")
+        self._lock = threading.RLock()
         self.data: Dict[str, Any] = self._load()
-        self._ensure_directories()
 
     def _load(self) -> Dict[str, Any]:
-        if not self.config_file.exists():
-            raise FileNotFoundError(f"Configuration file not found: {self.config_file}")
-        with open(self.config_file, "r", encoding="utf-8") as f:
-            return json.load(f)
+        source: Optional[Path] = None
+        if self.config_file.exists():
+            source = self.config_file
+        elif not self._explicit_path:
+            example_path = PROJECT_ROOT / "config.example.json"
+            if example_path.exists():
+                source = example_path
+
+        if source is None:
+            return copy.deepcopy(DEFAULT_CONFIG)
+
+        try:
+            with open(source, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                return copy.deepcopy(DEFAULT_CONFIG)
+            return _deep_merge(DEFAULT_CONFIG, loaded)
+        except (OSError, json.JSONDecodeError):
+            return copy.deepcopy(DEFAULT_CONFIG)
 
     def reload(self) -> None:
-        self.data = self._load()
+        with self._lock:
+            self.data = self._load()
 
     def save(self) -> None:
-        with open(self.config_file, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=2)
+        """Atomically writes config.json using temp file + fsync + os.replace."""
+        with self._lock:
+            self.config_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path: Optional[Path] = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(self.config_file.parent),
+                    prefix=f".{self.config_file.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    json.dump(self.data, tmp_file, indent=2)
+                    tmp_file.write("\n")
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+                os.replace(str(tmp_path), str(self.config_file))
+            except Exception:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+
+    def _resolve_path(self, raw_value: str) -> Path:
+        expanded = os.path.expanduser(os.path.expandvars(str(raw_value)))
+        p = Path(expanded)
+        return p if p.is_absolute() else (PROJECT_ROOT / p)
+
+    def ensure_directories(self) -> None:
+        """Creates runtime directories on demand (never called at import time)."""
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self.originals_dir.mkdir(parents=True, exist_ok=True)
+        self.framed_dir.mkdir(parents=True, exist_ok=True)
+
+    # Alias for backward compatibility
+    _ensure_directories = ensure_directories
+
+    # --- Top-Level ---
 
     @property
     def event_name(self) -> str:
-        return self.data.get("event_name", "Conference Headshots 2026")
+        return str(self.data.get("event_name") or DEFAULT_CONFIG["event_name"])
+
+    # --- Printer Section ---
 
     @property
-    def google_sheet_csv_url(self) -> str:
-        return self.data.get("google_sheet_csv_url", "")
+    def printer_config(self) -> Dict[str, Any]:
+        val = self.data.get("printer")
+        return val if isinstance(val, dict) else {}
 
     @property
-    def poll_interval_seconds(self) -> int:
-        return int(self.data.get("poll_interval_seconds", 30))
+    def printer_name(self) -> str:
+        return str(self.printer_config.get("printer_name") or DEFAULT_CONFIG["printer"]["printer_name"])
 
     @property
-    def auto_send_emails(self) -> bool:
-        return bool(self.data.get("auto_send_emails", True))
+    def dry_run(self) -> bool:
+        return bool(self.printer_config.get("dry_run", DEFAULT_CONFIG["printer"]["dry_run"]))
 
     @property
-    def email_rate_limit_seconds(self) -> float:
-        return float(self.data.get("email_rate_limit_seconds", 1.8))
+    def seconds_per_print(self) -> float:
+        try:
+            return max(0.0, float(self.printer_config.get("seconds_per_print", DEFAULT_CONFIG["printer"]["seconds_per_print"])))
+        except (TypeError, ValueError):
+            return float(DEFAULT_CONFIG["printer"]["seconds_per_print"])
 
     @property
-    def gmail_config(self) -> Dict[str, Any]:
-        return self.data.get("gmail", {})
+    def tray_capacity(self) -> int:
+        try:
+            return max(1, int(self.printer_config.get("tray_capacity", DEFAULT_CONFIG["printer"]["tray_capacity"])))
+        except (TypeError, ValueError):
+            return int(DEFAULT_CONFIG["printer"]["tray_capacity"])
+
+    @property
+    def ribbon_capacity(self) -> int:
+        try:
+            return max(1, int(self.printer_config.get("ribbon_capacity", DEFAULT_CONFIG["printer"]["ribbon_capacity"])))
+        except (TypeError, ValueError):
+            return int(DEFAULT_CONFIG["printer"]["ribbon_capacity"])
+
+    # --- Compositor Section ---
+
+    @property
+    def compositor_config(self) -> Dict[str, Any]:
+        val = self.data.get("compositor")
+        return val if isinstance(val, dict) else {}
+
+    @property
+    def output_width(self) -> int:
+        try:
+            return max(1, int(self.compositor_config.get("output_width", DEFAULT_CONFIG["compositor"]["output_width"])))
+        except (TypeError, ValueError):
+            return int(DEFAULT_CONFIG["compositor"]["output_width"])
+
+    @property
+    def output_height(self) -> int:
+        try:
+            return max(1, int(self.compositor_config.get("output_height", DEFAULT_CONFIG["compositor"]["output_height"])))
+        except (TypeError, ValueError):
+            return int(DEFAULT_CONFIG["compositor"]["output_height"])
+
+    @property
+    def dpi(self) -> int:
+        try:
+            return max(72, int(self.compositor_config.get("dpi", DEFAULT_CONFIG["compositor"]["dpi"])))
+        except (TypeError, ValueError):
+            return int(DEFAULT_CONFIG["compositor"]["dpi"])
+
+    @property
+    def jpeg_quality(self) -> int:
+        try:
+            val = int(self.compositor_config.get("jpeg_quality", DEFAULT_CONFIG["compositor"]["jpeg_quality"]))
+            return max(1, min(100, val))
+        except (TypeError, ValueError):
+            return int(DEFAULT_CONFIG["compositor"]["jpeg_quality"])
+
+    @property
+    def bleed_shrink_percent(self) -> float:
+        try:
+            val = float(self.compositor_config.get("bleed_shrink_percent", DEFAULT_CONFIG["compositor"]["bleed_shrink_percent"]))
+            return max(0.0, min(3.0, val))
+        except (TypeError, ValueError):
+            return float(DEFAULT_CONFIG["compositor"]["bleed_shrink_percent"])
+
+    @property
+    def bleed_shrink_percent_portrait(self) -> float:
+        raw = self.compositor_config.get("bleed_shrink_percent_portrait")
+        if raw is None or raw == "":
+            return self.bleed_shrink_percent
+        try:
+            return max(0.0, min(3.0, float(raw)))
+        except (TypeError, ValueError):
+            return self.bleed_shrink_percent
+
+    @property
+    def overlay_branding(self) -> Dict[str, Any]:
+        defaults = copy.deepcopy(DEFAULT_CONFIG["overlay_branding"])
+        raw = self.data.get("overlay_branding")
+        if isinstance(raw, dict):
+            defaults.update(raw)
+        return defaults
+
+    @property
+    def overlay_path(self) -> Path:
+        raw = self.compositor_config.get("overlay_path") or DEFAULT_CONFIG["compositor"]["overlay_path"]
+        return self._resolve_path(raw)
+
+    @property
+    def overlay_portrait_path(self) -> Path:
+        raw = self.compositor_config.get("overlay_portrait_path") or DEFAULT_CONFIG["compositor"]["overlay_portrait_path"]
+        return self._resolve_path(raw)
+
+    # --- Zenfolio Section ---
 
     @property
     def zenfolio_config(self) -> Dict[str, Any]:
-        return self.data.get("zenfolio", {})
+        val = self.data.get("zenfolio")
+        return val if isinstance(val, dict) else {}
 
     @property
-    def gps_config(self) -> Dict[str, Any]:
-        return self.data.get("gps", {})
+    def zenfolio_enabled_default(self) -> bool:
+        return bool(self.zenfolio_config.get("enabled", DEFAULT_CONFIG["zenfolio"]["enabled"]))
 
     @property
-    def gps_enabled(self) -> bool:
-        return bool(self.gps_config.get("enabled", False))
+    def zenfolio_gallery_url(self) -> str:
+        return str(self.zenfolio_config.get("gallery_url") or "")
 
     @property
-    def sms_config(self) -> Dict[str, Any]:
-        return self.data.get("sms", {})
+    def zenfolio_gallery_id(self) -> Optional[int]:
+        raw = self.zenfolio_config.get("gallery_id")
+        if raw is None or raw == "":
+            return None
+        try:
+            cleaned = str(raw).strip().lstrip("pP")
+            return int(cleaned) if cleaned else None
+        except (TypeError, ValueError):
+            return None
 
     @property
-    def sms_enabled(self) -> bool:
-        return bool(self.sms_config.get("enabled", False))
+    def zenfolio_upload_variant(self) -> str:
+        raw = str(self.zenfolio_config.get("upload_variant") or "framed").strip().lower()
+        return raw if raw in VALID_UPLOAD_VARIANTS else "framed"
+
+    # --- Paths Section ---
 
     @property
-    def sms_rate_limit_seconds(self) -> float:
-        return float(self.sms_config.get("rate_limit_seconds", 6.0))
+    def paths_config(self) -> Dict[str, Any]:
+        val = self.data.get("paths")
+        return val if isinstance(val, dict) else {}
 
     @property
-    def browser_profile_dir(self) -> Path:
-        p = Path(self.sms_config.get("browser_profile_dir", "data/browser_profile"))
-        return p if p.is_absolute() else (PROJECT_ROOT / p)
+    def originals_dir(self) -> Path:
+        raw = self.paths_config.get("originals_dir") or DEFAULT_CONFIG["paths"]["originals_dir"]
+        return self._resolve_path(raw)
+
+    @property
+    def framed_dir(self) -> Path:
+        raw = self.paths_config.get("framed_dir") or DEFAULT_CONFIG["paths"]["framed_dir"]
+        return self._resolve_path(raw)
 
     @property
     def database_path(self) -> Path:
-        p = Path(self.data.get("paths", {}).get("database_file", "data/booth.db"))
-        return p if p.is_absolute() else (PROJECT_ROOT / p)
+        raw = self.paths_config.get("database_file") or DEFAULT_CONFIG["paths"]["database_file"]
+        return self._resolve_path(raw)
 
-    @property
-    def tether_ingest_dir(self) -> Path:
-        p = Path(self.data.get("paths", {}).get("tether_ingest_dir", "shoot_folders/01_Tether_Ingest"))
-        return p if p.is_absolute() else (PROJECT_ROOT / p)
 
-    @property
-    def ready_to_deliver_dir(self) -> Path:
-        p = Path(self.data.get("paths", {}).get("ready_to_deliver_dir", "shoot_folders/03_Ready_To_Deliver"))
-        return p if p.is_absolute() else (PROJECT_ROOT / p)
-
-    def _ensure_directories(self) -> None:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        self.tether_ingest_dir.mkdir(parents=True, exist_ok=True)
-        self.ready_to_deliver_dir.mkdir(parents=True, exist_ok=True)
-        self.browser_profile_dir.mkdir(parents=True, exist_ok=True)
-
-# Singleton instance
+# Singleton instance (safe to import without config.json or disk mutation)
 config = Config()

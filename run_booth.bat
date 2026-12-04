@@ -1,16 +1,43 @@
 @echo off
-title Headshot Booth & Delivery System
+setlocal enabledelayedexpansion
+title Party Print Booth Server
 cd /d "%~dp0"
 
+set "VENV_DIR=%LOCALAPPDATA%\PartyPrintBooth\.venv"
+set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
+
 echo =========================================================
-echo    HEADSHOT BOOTH & DELIVERY SYSTEM - 1-CLICK RUNNER
+echo    PARTY PRINT BOOTH - 1-CLICK LAUNCHER
 echo =========================================================
 echo.
-echo Starting local Booth server at http://localhost:8000 ...
-echo Press Ctrl+C at any time to stop.
+
+if not exist "%VENV_PY%" (
+    echo Local environment not found at "%VENV_DIR%".
+    echo Running first-time setup...
+    call "%~dp0setup_laptop.bat"
+    if not exist "%VENV_PY%" (
+        echo [ERROR] Virtual environment setup did not complete.
+        pause
+        exit /b 1
+    )
+)
+
+if not exist "%~dp0config.json" (
+    if exist "%~dp0config.example.json" (
+        copy /Y "%~dp0config.example.json" "%~dp0config.json" >nul
+        echo Created default config.json from config.example.json.
+    )
+)
+
+echo Starting Party Print Booth at http://localhost:8000 ...
+echo Keep this window open during the event. Press Ctrl+C to shut down cleanly.
 echo.
 
-start "" http://localhost:8000
-python -m uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload
+REM Wait for /api/health before launching browser so HUD never loads a 404/connection-refused
+start /b "" powershell -NoProfile -WindowStyle Hidden -Command "for ($i = 0; $i -lt 40; $i++) { try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/api/health' -UseBasicParsing -TimeoutSec 1; if ($r.StatusCode -eq 200) { Start-Process 'http://localhost:8000'; break } } catch {} Start-Sleep -Milliseconds 500 }"
 
+"%VENV_PY%" -m uvicorn src.app:app --host 127.0.0.1 --port 8000
+
+echo.
+echo Server stopped.
 pause

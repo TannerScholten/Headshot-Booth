@@ -7,16 +7,18 @@ __pycache__/
 env/
 venv/
 
-# Database & SQLite files
+# Database & SQLite files (WAL/SHM/journal)
 data/*.db
-data/*.sqlite3
+data/*.db-wal
+data/*.db-shm
 data/*.db-journal
+data/*.sqlite3*
 
-# Shoot capture folders
-shoot_folders/01_Tether_Ingest/*
-shoot_folders/03_Ready_To_Deliver/*
-!shoot_folders/01_Tether_Ingest/.gitkeep
-!shoot_folders/03_Ready_To_Deliver/.gitkeep
+# Shoot capture & print folders
+shoot_folders/originals/*
+shoot_folders/framed/*
+!shoot_folders/originals/.gitkeep
+!shoot_folders/framed/.gitkeep
 
 # Large Adobe SDK zip & extracted docs (keep repo lightweight)
 LrC_15.3_202604090947-8f3672ed.release_SDK.zip

@@ -3,237 +3,218 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Operator HUD — {{ event_name }}</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=2.1">
+    <title>Party Print Booth — {{ event_name }}</title>
+    <link rel="stylesheet" href="/static/css/style.css?v=3.1">
 </head>
 <body>
-    <div class="hud-container">
-        
-        <!-- Top Navigation / Stats Bar -->
-        <header class="hud-header">
-            <div class="header-left">
-                <div class="status-dot online"></div>
-                <h1 class="event-title">{{ event_name }}</h1>
-            </div>
-            
-            <div class="header-stats">
-                <div class="stat-pill" title="Total registered attendees">
-                    <span class="stat-label">Registered</span>
-                    <span class="stat-val" id="stat-total">{{ stats.total_attendees }}</span>
-                </div>
-                <div class="stat-pill" title="Unique clients photographed and delivered">
-                    <span class="stat-label">Clients Shot</span>
-                    <span class="stat-val text-success" id="stat-clients">{{ stats.clients_shot }}</span>
-                </div>
-                <div class="stat-pill" title="Total keeper JPEG photo files uploaded to Zenfolio">
-                    <span class="stat-label">Photos Delivered</span>
-                    <span class="stat-val text-info" id="stat-photos">{{ stats.total_photos }}</span>
-                </div>
-            </div>
-
-            <div class="header-actions">
-                <button class="btn btn-secondary" id="btn-toggle-chime" onclick="toggleChime()" title="Toggle audio chime on subject change">
-                    <span id="chime-icon">🔔</span> <span id="chime-label">Chime: ON</span>
-                </button>
-                <button class="btn btn-secondary" id="btn-fullscreen" onclick="toggleFullscreen()" title="Toggle Fullscreen Mode (F11)">
-                    <span class="btn-icon">⛶</span> Fullscreen
-                </button>
-                <a href="/api/export-roster" class="btn btn-secondary" title="Download Attendee & Delivery Report as CSV">
-                    <span class="btn-icon">📥</span> Export CSV
-                </a>
-                <button class="btn btn-secondary" id="btn-sync-google" title="Fetch latest Google Form responses">
-                    <span class="btn-icon">🔄</span> Sync Form
-                </button>
-                <a href="/templates-editor" class="btn btn-secondary" title="Edit Email Copy">
-                    <span class="btn-icon">✉️</span> Email Template
-                </a>
-            </div>
-        </header>
-
-        <!-- Main HUD Center: Active Subject Banner (Compact Half-Height with Integrated QR) -->
-        <section class="active-subject-card {% if active_attendee %}active-selected{% endif %}" id="active-card" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 18px; min-height: 80px; gap: 16px;">
-            {% if active_attendee %}
-            <div class="active-left-col" style="flex: 1; display: flex; flex-direction: column; gap: 3px; min-width: 0;">
-                <div class="active-header-row" style="display: flex; align-items: center; gap: 10px;">
-                    <span class="active-tag" style="font-size: 10px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase;">CURRENT ACTIVE SUBJECT</span>
-                    <span class="active-id-badge" style="padding: 1px 7px; font-size: 11px;">ID: {{ active_attendee.id }}</span>
-                </div>
-                <div class="active-name-row" style="display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;">
-                    <h2 class="active-name" style="font-size: 26px; font-weight: 800; color: #ffffff; line-height: 1.1; margin: 0;">{{ active_attendee.first_name }} {{ active_attendee.last_name }}</h2>
-                    <div class="active-details" style="font-size: 14px; color: #cbd5e1; margin: 0;">
-                        {% if active_attendee.title %}<span class="active-title">{{ active_attendee.title }}</span>{% endif %}
-                        {% if active_attendee.organization %}<span class="active-org">&bull; {{ active_attendee.organization }}</span>{% endif %}
-                    </div>
-                </div>
-                <div class="active-meta-row" style="display: flex; align-items: center; gap: 14px; font-size: 12px; color: #94a3b8; flex-wrap: wrap;">
-                    <span class="active-email">✉️ {{ active_attendee.email }}</span>
-                    {% if active_attendee.phone %}<span class="active-phone">📞 {{ active_attendee.phone }}</span>{% endif %}
-                    {% if active_attendee.zenfolio_gallery_url %}
-                    <span class="gallery-link-group" style="display: inline-flex; align-items: center; gap: 4px;">
-                        <a href="{{ active_attendee.zenfolio_gallery_url }}" target="_blank" class="active-gallery-link">🔗 Gallery</a>
-                        <button class="btn-copy-url" onclick="copyGalleryUrl('{{ active_attendee.zenfolio_gallery_url }}')" title="Copy gallery link">📋 Copy</button>
-                    </span>
-                    {% endif %}
-                    <div class="active-actions-inline" style="display: inline-flex; align-items: center; gap: 6px; margin-left: auto;">
-                        {% if active_attendee.zenfolio_gallery_url %}
-                        <button class="btn btn-xs btn-secondary" onclick="resendEmail({{ active_attendee.id }})" title="Resend email">✉️ Resend</button>
-                        {% endif %}
-                        <button class="btn btn-xs btn-warning" onclick="newSession({{ active_attendee.id }})" title="New outfit/session">👔 Outfit #2</button>
-                        <button class="btn btn-xs btn-outline" onclick="clearActive()" title="Clear active subject">✕ Clear</button>
+    <div class="hud-shell">
+        <!-- Top Status Bar (Readable 3-4ft on 15.6" display) -->
+        <header class="hud-topbar">
+            <div class="topbar-brand">
+                <span class="conn-dot online" id="conn-dot" title="Server connection"></span>
+                <div class="brand-text">
+                    <h1 class="event-title">{{ event_name }}</h1>
+                    <div class="printer-meta">
+                        <span class="status-pill" id="printer-status-pill">Connecting...</span>
+                        <span class="eta-pill" id="queue-eta-pill">ETA: Idle</span>
                     </div>
                 </div>
             </div>
-            {% else %}
-            <div class="active-left-col empty-state-compact" style="flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 4px;">
-                <div class="active-header-row">
-                    <span class="active-tag" style="font-size: 10px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase;">CURRENT ACTIVE SUBJECT</span>
-                </div>
-                <div class="active-name-row" style="display: flex; align-items: baseline; gap: 12px;">
-                    <h2 class="active-name text-muted" style="font-size: 26px; font-weight: 800; line-height: 1.1; margin: 0;">No Subject Selected</h2>
-                    <span class="empty-hint" style="font-size: 13px; color: #94a3b8;">Type a name below or press <strong>Alt+N</strong> for walk-in registration</span>
+
+            <div class="topbar-consumables">
+                <button class="consumable-card" id="tray-card" onclick="openConsumablesModal()" title="Click to adjust paper tray count">
+                    <span class="consumable-label">PAPER TRAY</span>
+                    <span class="consumable-value" id="tray-count">--/18</span>
+                </button>
+                <button class="consumable-card" id="ribbon-card" onclick="openConsumablesModal()" title="Click to adjust ink ribbon count">
+                    <span class="consumable-label">INK RIBBON</span>
+                    <span class="consumable-value" id="ribbon-count">--/54</span>
+                </button>
+                <div class="consumable-card stat-printed">
+                    <span class="consumable-label">PRINTED TONIGHT</span>
+                    <span class="consumable-value" id="total-printed">0</span>
                 </div>
             </div>
-            {% endif %}
 
-            <!-- Right Edge Integrated QR Code (Double Size for Easy Phone Scanning) -->
-            <div class="active-qr-box" onclick="openQrModal()" title="Click to enlarge Walk-Up Registration QR Code" style="display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(15, 23, 42, 0.85); border: 1px solid #334155; border-radius: 8px; padding: 6px 8px; cursor: pointer; flex-shrink: 0; width: 124px;">
-                <img src="/static/img/registration_qr.png" alt="Register QR" class="active-qr-img" style="width: 110px; height: 110px; max-width: 110px; max-height: 110px; background: #ffffff; border-radius: 6px; padding: 3px; display: block;">
-                <span class="active-qr-label" style="font-size: 10px; font-weight: 700; color: #38bdf8; margin-top: 4px; text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap;">📱 Scan to Register</span>
-            </div>
-        </section>
+            <div class="topbar-controls">
+                <button class="btn btn-lg btn-warning" id="btn-pause-resume" onclick="togglePauseResume()">
+                    ⏸ Pause Queue
+                </button>
 
-        <!-- Search & Attendee Selection Panel -->
-        <div class="workspace-grid">
-            
-            <!-- Left: Live Search & Roster -->
-            <div class="panel roster-panel">
-                <div class="panel-header">
-                    <div class="search-box">
-                        <span class="search-icon">🔍</span>
-                        <input type="text" id="search-input" class="search-input" placeholder="Search attendees by name, org, email, or ID... (Press / to focus)" autofocus>
-                        <button class="btn-clear" id="search-clear" onclick="clearSearch()">✕</button>
+                <div class="zenfolio-bar">
+                    <div class="zf-counts" id="zf-counts" title="Zenfolio Gallery Sync Status">
+                        <span class="zf-pill zf-ok" id="zf-uploaded">0 Synced</span>
+                        <span class="zf-pill zf-pending" id="zf-pending">0 Pending</span>
+                        <span class="zf-pill zf-err hidden" id="zf-failed">0 Failed</span>
                     </div>
-                    <button class="btn btn-primary" onclick="openWalkInModal()">
-                        + Walk-In (Alt+N)
+                    <button class="btn btn-md btn-secondary" id="btn-zf-toggle" onclick="toggleZenfolioSync()" title="Toggle background Zenfolio uploads">
+                        ☁ Sync: ON
+                    </button>
+                    <button class="btn btn-md btn-danger hidden" id="btn-zf-retry" onclick="retryZenfolioFailed()" title="Retry failed Zenfolio uploads">
+                        ↻ Retry
                     </button>
                 </div>
 
-                <!-- Filter Pills -->
-                <div class="filter-bar">
-                    <button class="filter-pill" id="pill-all" onclick="setFilter('all')">All</button>
-                    <button class="filter-pill active" id="pill-unshot" onclick="setFilter('unshot')">⏳ Waiting / Unshot</button>
-                    <button class="filter-pill" id="pill-delivered" onclick="setFilter('delivered')">✅ Delivered</button>
-                </div>
-
-                <div class="attendee-list" id="attendee-list">
-                    <!-- Populated dynamically via JS -->
-                    {% for a in recent_attendees %}
-                    <div class="attendee-item {% if active_attendee and active_attendee.id == a.id %}selected{% endif %}" onclick="selectAttendee({{ a.id }})">
-                        <div class="item-left">
-                            <span class="item-id">#{{ a.id }}</span>
-                            <div class="item-info">
-                                <span class="item-name">{{ a.first_name }} {{ a.last_name }}</span>
-                                <span class="item-sub">
-                                    {% if a.title %}{{ a.title }}{% endif %}
-                                    {% if a.organization %} &bull; {{ a.organization }}{% endif %}
-                                </span>
-                            </div>
-                        </div>
-                        <div class="item-right">
-                            <span class="item-email">{{ a.email }}</span>
-                            {% if a.photo_count and a.photo_count > 0 %}
-                            <span class="badge badge-success">{{ a.photo_count }} photos</span>
-                            {% endif %}
-                        </div>
-                    </div>
-                    {% endfor %}
+                <div class="utility-btns">
+                    <button class="btn btn-icon-only btn-secondary" id="btn-chime" onclick="toggleChime()" title="Toggle arrival chime">🔔</button>
+                    <button class="btn btn-icon-only btn-secondary" id="btn-fullscreen" onclick="toggleFullscreen()" title="Toggle Fullscreen (F11)">⛶</button>
                 </div>
             </div>
+        </header>
 
-            <!-- Right: Delivery Queue & Recent Outbox -->
-            <div class="panel queue-panel">
-                <div class="panel-header">
-                    <h3>Recent Deliveries</h3>
-                    <div style="display: flex; gap: 6px;">
-                        <button class="btn btn-sm btn-secondary" onclick="retryFailedDeliveries()" title="Re-send all failed emails">🔁 Retry Failed</button>
-                        <button class="btn btn-sm btn-secondary" onclick="refreshOutbox()">Refresh</button>
-                    </div>
-                </div>
-                <div class="queue-list" id="queue-list">
-                    <div class="queue-loading">Loading outbox status...</div>
+        <!-- Server Offline Banner -->
+        <div class="alert-banner alert-critical hidden" id="offline-banner">
+            <div class="alert-content">
+                <span class="alert-icon">⚡</span>
+                <div>
+                    <div class="alert-title">BOOTH SERVER DISCONNECTED</div>
+                    <div class="alert-sub">Check the terminal running run_booth.bat — retrying every second...</div>
                 </div>
             </div>
-
         </div>
 
+        <!-- Prominent Consumables / Printer Pause / Overlay Warning Banner -->
+        <div class="alert-banner hidden" id="pause-banner">
+            <div class="alert-content">
+                <span class="alert-icon" id="pause-banner-icon">⚠️</span>
+                <div>
+                    <div class="alert-title" id="pause-banner-title">PRINT QUEUE PAUSED</div>
+                    <div class="alert-sub" id="pause-banner-sub">Resolve issue to continue printing.</div>
+                </div>
+            </div>
+            <div class="alert-actions" id="pause-banner-actions"></div>
+        </div>
+
+        <!-- Main 2-Column Workspace -->
+        <main class="hud-workspace">
+            <!-- Left Panel: Latest Keeper & Multi-Keeper Burst Selection -->
+            <section class="panel keeper-panel">
+                <div class="panel-header">
+                    <div class="panel-title-group">
+                        <h2 class="panel-title">LATEST KEEPER</h2>
+                        <span class="job-badge hidden" id="keeper-job-badge">#0000</span>
+                        <span class="orient-badge hidden" id="keeper-orient-badge">3:2</span>
+                        <span class="waiting-badge hidden" id="keeper-waiting-badge">1 waiting</span>
+                    </div>
+                    <div class="keeper-status-note" id="keeper-status-note">Waiting for export...</div>
+                </div>
+
+                <!-- Pending Keepers Filmstrip (Compare burst & pick which 1 to print) -->
+                <div class="pending-filmstrip hidden" id="pending-filmstrip"></div>
+
+                <!-- 1-Click Burst Action Bar (Visible when >1 keeper waiting) -->
+                <div class="burst-bar hidden" id="burst-bar">
+                    <label class="burst-checkbox-label">
+                        <input type="checkbox" id="chk-burst-digital" checked>
+                        <span id="burst-checkbox-text">Also upload other 1 waiting keeper to Zenfolio (0 prints)</span>
+                    </label>
+                    <button class="btn btn-sm btn-digital" id="btn-all-digital" onclick="confirmAllPendingDigital()" title="Hotkey: A">
+                        ☁ All <span id="all-digital-count">2</span> Digital Only (A)
+                    </button>
+                </div>
+
+                <div class="keeper-stage" id="keeper-stage">
+                    <div class="keeper-empty" id="keeper-empty">
+                        <div class="empty-camera-icon">📸</div>
+                        <div class="empty-title">Ready for Lightroom Export</div>
+                        <div class="empty-sub">Select keepers in Lightroom Classic and press <strong>Ctrl+Shift+E</strong> (Party Print Booth)</div>
+                    </div>
+                    <img id="keeper-preview-img" class="keeper-preview hidden" alt="Latest Keeper Framed Preview">
+                </div>
+
+                <div class="keeper-controls" id="keeper-controls">
+                    <div class="label-row">
+                        <label for="keeper-label-input" class="label-caption">GROUP / GUEST LABEL</label>
+                        <input
+                            type="text"
+                            id="keeper-label-input"
+                            class="label-input"
+                            placeholder="Optional: e.g. Table 4 - Smith Family (hotkeys disabled while typing)"
+                            maxlength="80"
+                            autocomplete="off"
+                        >
+                        <button class="btn btn-md btn-secondary" id="btn-save-label" onclick="saveCurrentLabel()">Save Label</button>
+                    </div>
+
+                    <div class="copies-grid" id="copies-grid">
+                        <button class="btn-copy" data-copies="1" onclick="confirmSelectedKeeper(1)"><span class="copy-num">1</span><span class="copy-word">PRINT</span></button>
+                        <button class="btn-copy" data-copies="2" onclick="confirmSelectedKeeper(2)"><span class="copy-num">2</span><span class="copy-word">PRINTS</span></button>
+                        <button class="btn-copy" data-copies="3" onclick="confirmSelectedKeeper(3)"><span class="copy-num">3</span><span class="copy-word">PRINTS</span></button>
+                        <button class="btn-copy" data-copies="4" onclick="confirmSelectedKeeper(4)"><span class="copy-num">4</span><span class="copy-word">PRINTS</span></button>
+                        <button class="btn-copy" data-copies="5" onclick="confirmSelectedKeeper(5)"><span class="copy-num">5</span><span class="copy-word">PRINTS</span></button>
+                        <button class="btn-copy" data-copies="6" onclick="confirmSelectedKeeper(6)"><span class="copy-num">6</span><span class="copy-word">PRINTS</span></button>
+                    </div>
+
+                    <div class="secondary-actions">
+                        <button class="btn btn-lg btn-digital" id="btn-digital-only" onclick="confirmSelectedKeeper(0)">
+                            ☁ Digital Only (0 Prints)
+                        </button>
+                        <button class="btn btn-lg btn-discard" id="btn-discard-keeper" onclick="discardKeeper()">
+                            ✕ Skip / Discard
+                        </button>
+                        <button class="btn btn-lg btn-primary hidden" id="btn-reprint-latest" onclick="reprintLatest()">
+                            +1 Copy Reprint
+                        </button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Right Panel: Print Queue & Recent -->
+            <section class="panel queue-panel">
+                <div class="panel-header">
+                    <div class="panel-title-group">
+                        <h2 class="panel-title">PRINT QUEUE &amp; RECENT</h2>
+                    </div>
+                    <div class="queue-header-right">
+                        <div class="queue-filter-pills">
+                            <button class="filter-pill active" id="qfilter-all" onclick="setQueueFilter('all')">All</button>
+                            <button class="filter-pill" id="qfilter-print" onclick="setQueueFilter('print')">Print Queue</button>
+                            <button class="filter-pill" id="qfilter-digital" onclick="setQueueFilter('digital')">Digital Only</button>
+                        </div>
+                        <span class="queue-summary" id="queue-summary">0 active</span>
+                    </div>
+                </div>
+
+                <div class="queue-list" id="queue-list">
+                    <div class="queue-empty">No keepers received yet tonight.</div>
+                </div>
+            </section>
+        </main>
     </div>
 
-    <!-- Walk-In Modal Popup -->
-    <div class="modal-overlay" id="walkin-modal">
+    <!-- Consumables Quick-Adjust Modal -->
+    <div class="modal-overlay hidden" id="consumables-modal">
         <div class="modal-card">
             <div class="modal-header">
-                <h2>⚡ Quick Walk-In Registration</h2>
-                <button class="modal-close" onclick="closeWalkInModal()">✕</button>
+                <h3>SELPHY CP1500 Consumables</h3>
+                <button class="modal-close" onclick="closeConsumablesModal()">✕</button>
             </div>
-            <form id="walkin-form" onsubmit="submitWalkIn(event)">
-                <div class="form-row">
-                    <div class="form-group">
-                        <label>First Name *</label>
-                        <input type="text" id="w-first" required autofocus>
-                    </div>
-                    <div class="form-group">
-                        <label>Last Name *</label>
-                        <input type="text" id="w-last" required>
-                    </div>
+            <div class="modal-body">
+                <p class="modal-hint">Use the 1-click buttons after swapping media, or enter exact remaining sheet counts if starting mid-pack.</p>
+                <div class="modal-quick-row">
+                    <button class="btn btn-lg btn-success" onclick="reloadTray(); closeConsumablesModal();">📄 Reloaded Tray (+18)</button>
+                    <button class="btn btn-lg btn-success" onclick="swapRibbon(); closeConsumablesModal();">🎞 Swapped Ribbon (+54)</button>
                 </div>
-                <div class="form-group">
-                    <label>Email Address *</label>
-                    <input type="email" id="w-email" required placeholder="recipient@company.com">
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label>Organization / Company</label>
-                        <input type="text" id="w-org" placeholder="Acme Corp">
+                <div class="modal-inputs-row">
+                    <div class="input-group">
+                        <label for="input-tray-manual">Tray Remaining</label>
+                        <input type="number" id="input-tray-manual" min="0" max="54">
                     </div>
-                    <div class="form-group">
-                        <label>Title / Role</label>
-                        <input type="text" id="w-title" placeholder="Director of Sales">
+                    <div class="input-group">
+                        <label for="input-ribbon-manual">Ribbon Remaining</label>
+                        <input type="number" id="input-ribbon-manual" min="0" max="108">
                     </div>
                 </div>
-                <div class="form-group">
-                    <label>Phone (Optional)</label>
-                    <input type="text" id="w-phone" placeholder="555-0192">
-                </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" onclick="closeWalkInModal()">Cancel (Esc)</button>
-                    <button type="submit" class="btn btn-primary">Save & Set Active (Enter)</button>
-                </div>
-            </form>
-        </div>
-    </div>
-
-    <!-- QR Code Large Display Modal -->
-    <div class="modal" id="qr-modal" style="display: none;">
-        <div class="modal-backdrop" onclick="closeQrModal()"></div>
-        <div class="modal-card" style="max-width: 380px; text-align: center; padding: 30px 24px;">
-            <div class="modal-header" style="justify-content: center; margin-bottom: 12px;">
-                <h3 style="margin: 0; font-size: 20px;">📱 Walk-Up Registration</h3>
             </div>
-            <p style="color: var(--text-muted); font-size: 14px; margin-bottom: 20px;">
-                Scan with your phone camera to open the sign-in form:
-            </p>
-            <div style="background: #ffffff; padding: 16px; border-radius: 12px; display: inline-block; box-shadow: 0 4px 20px rgba(0,0,0,0.3); margin-bottom: 20px;">
-                <img src="/static/img/registration_qr.png" alt="Registration QR Code" style="width: 240px; height: 240px; display: block;">
-            </div>
-            <div class="modal-footer" style="justify-content: center;">
-                <button type="button" class="btn btn-secondary" onclick="closeQrModal()">Close (Esc)</button>
+            <div class="modal-footer">
+                <button class="btn btn-md btn-secondary" onclick="closeConsumablesModal()">Cancel</button>
+                <button class="btn btn-md btn-primary" onclick="saveManualConsumables()">Save Exact Counts</button>
             </div>
         </div>
     </div>
 
-    <!-- Toast Alert Box -->
     <div class="toast-container" id="toast-container"></div>
 
-    <script src="/static/js/app.js?v=2.3"></script>
+    <script src="/static/js/app.js?v=3.1"></script>
 </body>
 </html>

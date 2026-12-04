@@ -1,193 +1,77 @@
-# 💻 Laptop Setup & Operator Deployment Guide
-### Automated Headshot Photobooth & Delivery System
-
-Follow these simple, step-by-step instructions to set up your laptop for the conference headshot station.
+# Laptop Setup & Live-Event Operator Guide
+### Party Print Booth (Canon SELPHY CP1500 + Lightroom Classic + Zenfolio)
 
 ---
 
-## 📋 Checklist Overview
-- [ ] **Step 1:** Install Prerequisites (Python, Git, Lightroom Classic)
-- [ ] **Step 2:** Download the Project Code
-- [ ] **Step 3:** Install Python Dependencies
-- [ ] **Step 4:** Configure `config.json` (Google Form, Gmail, Zenfolio)
-- [ ] **Step 5:** *(Optional)* Pair Google Messages for Free SMS
-- [ ] **Step 6:** Install the Lightroom Classic Plugin
-- [ ] **Step 7:** Run the Pre-Shoot Verification Test
-- [ ] **Step 8:** Day-of-Event Operating Instructions
+## 1. Prerequisites
+- **Windows 11** laptop (ASUS Vivobook Pro 15 or similar)
+- **Python 3.10+** installed with **"Add python.exe to PATH"** checked
+- **Adobe Lightroom Classic**
+- **Canon SELPHY CP1500** connected via USB-C, loaded with Canon **RP-108** 4x6" postcard paper (18 sheets/tray) and ink ribbon (54 prints/cassette)
 
 ---
 
-## 🛠️ Step 1: Install Prerequisites
-
-1. **Python 3.10+ (Windows 64-bit):**
-   * Download from [python.org/downloads](https://www.python.org/downloads/).
-   * ⚠️ **CRITICAL:** On the very first installer screen, check the box: **`☑ Add python.exe to PATH`**.
-   * Click **Install Now**.
-2. **Git for Windows (Recommended):**
-   * Download from [gitforwindows.org](https://gitforwindows.org/) (use standard default options).
-3. **Adobe Lightroom Classic:**
-   * Ensure Lightroom Classic is installed and updated via Adobe Creative Cloud.
+## 2. One-Time Laptop Setup
+1. Open the project folder and double-click **`setup_laptop.bat`**.
+   - Creates a fast local virtual environment at `%LOCALAPPDATA%\PartyPrintBooth\.venv` (kept outside Google Drive so multiple machines stay isolated).
+   - Installs dependencies (`fastapi`, `uvicorn`, `Pillow`, `pywin32`, `requests`, `jinja2`).
+   - Copies `config.example.json` to `config.json` if missing.
+   - Runs `list_printers.py` to inspect the Canon SELPHY CP1500.
+2. Open `config.json` and fill in your **Zenfolio** `username` and `password` (`gallery_url` and `gallery_id: 143105713` are pre-populated).
+   - Set `"dry_run": false` for real printing (`true` simulates 41s prints without touching the printer).
 
 ---
 
-## 📂 Step 2: Download the Project
-
-Open **Command Prompt** or **PowerShell** on your laptop and run:
-
-```bash
-git clone https://github.com/TannerScholten/Headshot-Booth.git
-cd Headshot-Booth
-```
-
-*(Alternatively, download the repository as a ZIP from GitHub, extract it to your Documents or Desktop folder, and open a terminal inside that folder).*
+## 3. Customizing Print Overlays (Landscape & Portrait)
+`assets/overlay.png` (`1800x1200`) and `assets/overlay_portrait.png` (`1200x1800`) use separate layouts so portrait text/logos are never stretched or rotated sideways:
+- Edit `"overlay_branding"` in `config.json` (`title`, `subtitle`, `logo_path`, `text_color`, `accent_color`, `bottom_scrim`, `border_frame`) and run:
+  ```bat
+  %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe build_overlays.py
+  ```
+- To design custom frames in Photoshop/Canva, pass `--template-guide` to generate `assets/template_guide_landscape_1800x1200.png` and `assets/template_guide_portrait_1200x1800.png` showing the CP1500 overspray trim zone (red) and safe zone (green).
 
 ---
 
-## 📦 Step 3: Install Dependencies
-
-In your project folder (`Headshot-Booth`), run:
-
-```bash
-pip install -r requirements.txt
-```
-
-*(This automatically installs FastAPI, Uvicorn, Requests, Jinja2, Pydantic, and Playwright).*
+## 4. Critical Windows 11 SELPHY CP1500 Borderless Setup
+Windows 11 modern print dialogs ignore per-app borderless settings unless configured in **Printing preferences**:
+1. Open **Windows Settings > Bluetooth & devices > Printers & scanners > Canon SELPHY CP1500 > Printing preferences**.
+2. Set **Paper Size** to **Postcard (4x6" / 100x148 mm)**.
+3. Enable **Borderless** printing.
+4. Click **Apply** and **OK**.
+5. Re-run `list_printers.py` and confirm it reports **`BORDERLESS OK`** (not `BORDERED MARGINS DETECTED`).
 
 ---
 
-## ⚙️ Step 4: Configure `config.json`
-
-Create your local `config.json` by copying `config.example.json` (or editing existing `config.json`):
-
-```bash
-copy config.example.json config.json
-```
-
-Open `config.json` in Notepad or VS Code and update your credentials:
-
-```json
-{
-  "event_name": "Conference Headshots 2026",
-  "google_sheet_csv_url": "https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/edit",
-  "poll_interval_seconds": 10,
-  "auto_send_emails": true,
-  "email_rate_limit_seconds": 1.8,
-  "gmail": {
-    "sender_name": "Tanner Scholten Photography",
-    "sender_email": "your_email@gmail.com",
-    "app_password": "xxxx xxxx xxxx xxxx",
-    "smtp_server": "smtp.gmail.com",
-    "smtp_port": 587
-  },
-  "zenfolio": {
-    "username": "your_zenfolio_login_email@example.com",
-    "password": "your_zenfolio_password",
-    "master_group_url": "https://www.tannereli.com/headshots2026",
-    "master_group_id": 140572127876386648
-  },
-  "sms": {
-    "enabled": false,
-    "rate_limit_seconds": 6.0,
-    "browser_profile_dir": "data/browser_profile"
-  },
-  "paths": {
-    "tether_ingest_dir": "C:/Users/tscho/Pictures/Headshots 2026/01_Tether_Ingest",
-    "ready_to_deliver_dir": "C:/Users/tscho/Pictures/Headshots 2026/02_Ready_To_Deliver",
-    "database_file": "data/booth.db"
-  }
-}
-```
-
-### 🔑 Credential Quick-Links:
-* **Google Sheet CSV URL:** In your Google Sheet linked to the registration form $\rightarrow$ **File > Share > Publish to web** $\rightarrow$ Select **Entire Document (or Form Responses 1)** $\rightarrow$ Choose **Comma-separated values (.csv)** $\rightarrow$ Click **Publish** and copy the link.
-* **Gmail 16-Character App Password:** Go to [myaccount.google.com/security](https://myaccount.google.com/security) $\rightarrow$ Ensure **2-Step Verification** is enabled $\rightarrow$ Search for **App passwords** $\rightarrow$ Create one named `"Headshot Booth"` $\rightarrow$ Paste the 16 letters into `app_password`.
-* **Zenfolio:** Enter your standard Zenfolio login credentials and your target Master Group URL.
-
----
-
-## 📱 Step 5: (Optional) Pair Google Messages for Zero-Cost SMS
-
-If you want the booth to automatically text gallery links to attendees who enter a mobile number:
-
-1. Install the Playwright Chromium browser binary:
-   ```bash
-   playwright install chromium
-   ```
-2. Launch the 1-time pairing window:
-   ```bash
-   python -m src.sms_service --setup
-   ```
-3. A Chromium browser window will open to `messages.google.com/web`.
-4. On your Android phone, open the **Google Messages** app $\rightarrow$ Tap your profile picture $\rightarrow$ **Device pairing** $\rightarrow$ **QR code scanner**.
-5. Scan the QR code on your laptop screen and check **"Remember this computer"**.
-6. Once your messages appear, return to your terminal and press **Enter**.
-7. In `config.json`, change `"enabled": false` to `"enabled": true` under `"sms"`.
-
----
-
-## 🔌 Step 6: Install the Lightroom Classic Plugin
-
+## 5. Install the Lightroom Classic Plugin (2 Export Presets)
 1. Open **Adobe Lightroom Classic**.
-2. Go to the top menu: **File > Plug-in Manager...**
-3. Click the **Add** button in the bottom-left corner of the dialog.
-4. Navigate into your `Headshot-Booth` folder and select the **`HeadshotBooth.lrplugin`** folder.
-5. Click **Select Folder**.
-6. You should see a green circle indicating **"Installed and running"**. Click **Done**.
+2. Go to **File > Plug-in Manager...** > click **Add**.
+3. Select the **`PartyPrintBooth.lrplugin`** folder inside this project.
+4. Verify status shows **Installed and running**, then click **Done**.
+5. Create two Lightroom Export Presets using **Export To: Party Print Booth**:
+   - **Preset 1 — Booth Print + Gallery**: Workflow Mode = **`Send to Booth HUD (Choose Print + Upload)`**.
+   - **Preset 2 — Digital Gallery Only**: Workflow Mode = **`Digital Gallery Only (0 Prints — Auto-Upload)`** (for extra poses/candids that need zero prints).
 
 ---
 
-## 🧪 Step 7: Pre-Shoot Verification Test
-
-Before heading to the venue, test the full pipeline offline on your laptop by running:
-
-```bash
-python mock_shoot.py
-```
-
-* This tests database initialization, attendee intake, tether folder watching, XMP sidecar generation, and Zenfolio/Gmail delivery simulation.
-* You should see **`ALL 4 STAGES TESTED SUCCESSFULLY!`** at the end.
+## 6. Pre-Event Verification
+1. Verify Zenfolio gallery access:
+   ```bat
+   %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe test_zenfolio.py
+   ```
+2. Test full pipeline with `"dry_run": true` in `config.json`:
+   - Double-click `run_booth.bat` to open `http://localhost:8000`.
+   - Run `mock_shoot.py --group-burst 4 --label "Table 4"` in another terminal, pick 1 pose on the filmstrip, and press `2` to verify 2 prints + 3 auto-queued Digital Only uploads.
 
 ---
 
-## 🚀 Step 8: Day of the Event — Operating the Booth
-
-### 1. Start the Booth Server
-* Double-click **`run_booth.bat`** in the `Headshot-Booth` folder (or run `python -m uvicorn src.app:app --host 0.0.0.0 --port 8000`).
-* *Note: The application automatically prevents Windows Modern Standby from sleeping your USB ports during idle periods.*
-* Open **`http://localhost:8000`** in Google Chrome or Microsoft Edge.
-
-### 2. Configure Lightroom Classic Tethering
-1. **Critical for Canon R5 Mark II:** In Lightroom Classic, go to **Edit > Preferences > General** tab $\rightarrow$ Check **"Use Canon SDK for Tethering Canon Cameras"** $\rightarrow$ Restart Lightroom.
-2. Connect your **Canon EOS R5 Mark II** via USB-C.
-3. In Lightroom Classic: **File > Tethered Capture > Start Tethered Capture...**
-4. Set the **Destination Folder** to:  
-   `C:\Users\tscho\Pictures\Headshots 2026\01_Tether_Ingest`
-5. Set the **Session Name** to: `Day_1_Monday` (or current day).
-6. Set File Naming to **Original Filename** (or default camera filename).
-
-### 3. In-Booth Shooting Flow
-1. **Intake / Selection:**
-   * When an attendee walks up, type a few letters of their name in the HUD search box and press **Enter** (or press **Alt+N** for a walk-in registration).
-   * Confirm the high-contrast **42pt name & organization** on screen.
-2. **Capture:**
-   * Snap 4–6 photos on the Canon R5 Mk II. Raw captures land in `01_Tether_Ingest` with instant `.xmp` metadata sidecars.
-3. **Cull & Deliver:**
-   * In Lightroom Classic, select your 1–2 keeper photos and press **`P`** (Flag as Pick).
-   * Press **`Ctrl+Shift+E`** (or click **Export > Headshot Booth - Auto Zenfolio & Email Delivery**).
-   * Lightroom displays an on-screen bezel: **`"Delivered to [Name]! 🚀"`**.
-   * The attendee immediately receives their personalized email (and optional text message) with their private gallery link.
-4. **Outfit Change / Session #2:**
-   * If an attendee returns later for an outfit change, click **👔 Outfit Change / Session #2** on the HUD.
-
----
-
-## 🛟 Troubleshooting & Quick Tips
-
-* **Venue Wi-Fi dropped momentarily?**  
-  Click the **`🔁 Retry Failed`** button in the HUD Recent Deliveries header once Wi-Fi reconnects to re-send all queued notices with 1 click.
-* **Need to copy a gallery link on the spot?**  
-  Click the **`📋 Copy Link`** button on the active subject card in the HUD.
-* **Want to edit the delivery email copy?**  
-  Click **`✉️ Email Template`** in the top bar to edit the template with live preview.
-* **Silence sound cues in quiet rooms:**  
-  Click **`🔔 Chime: ON`** in the top bar to toggle sound off.
+## 7. Day-of-Event Operation
+1. Double-click **`run_booth.bat`** (keeps Windows display & USB-C active via `ES_DISPLAY_REQUIRED`).
+2. Put the browser in **Fullscreen (`⛶` / F11)**.
+3. Export keepers from Lightroom Classic (`Ctrl+Shift+E`).
+4. On the HUD:
+   - **Single export**: optionally type a **Group / Guest Label** (hotkeys are suppressed while typing), then press **`1`–`6`**, **Digital Only**, or **Skip / Discard**.
+   - **Multi-keeper group burst**: compare thumbnails in the filmstrip (`ArrowLeft` / `ArrowRight` or click), select the **1** pose to print, and press **`1`–`6`**. With **"Also upload other N waiting keeper(s) to Zenfolio"** checked, the remaining keepers automatically upload as Digital Only! Or press **`A`** for **All Digital Only**.
+   - Use the **All | Print Queue | Digital Only** pills on the right panel to filter the live job list.
+5. When the red banner flashes **RELOAD PAPER TRAY** or **SWAP INK RIBBON**:
+   - Wait for any active card to finish ejecting, swap the RP-108 tray/ribbon, and click **Reloaded Tray (+18)** or **Swapped Ribbon (+54)** to auto-resume.
+6. If venue Wi-Fi drops, keep shooting and printing normally—Zenfolio uploads pause in backoff and automatically catch up once Wi-Fi returns (or click **↻ Retry** for failed items).

@@ -1,30 +1,42 @@
 {
-  "event_name": "Conference Headshots 2026",
-  "google_sheet_csv_url": "YOUR_GOOGLE_SHEET_CSV_URL_HERE",
-  "poll_interval_seconds": 30,
-  "auto_send_emails": true,
-  "email_rate_limit_seconds": 1.8,
-  "gmail": {
-    "sender_name": "Your Name Photography",
-    "sender_email": "your_email@gmail.com",
-    "app_password": "your_app_password",
-    "smtp_server": "smtp.gmail.com",
-    "smtp_port": 587
+  "event_name": "Holiday Party Print Booth 2026",
+  "printer": {
+    "printer_name": "Canon SELPHY CP1500",
+    "dry_run": false,
+    "seconds_per_print": 41.0,
+    "tray_capacity": 18,
+    "ribbon_capacity": 54
+  },
+  "compositor": {
+    "output_width": 1800,
+    "output_height": 1200,
+    "dpi": 300,
+    "jpeg_quality": 95,
+    "bleed_shrink_percent": 2.5,
+    "bleed_shrink_percent_portrait": null,
+    "overlay_path": "assets/overlay.png",
+    "overlay_portrait_path": "assets/overlay_portrait.png"
+  },
+  "overlay_branding": {
+    "title": "HOLIDAY PARTY 2026",
+    "subtitle": "",
+    "logo_path": "assets/logo.png",
+    "text_color": "#FFF8E7",
+    "accent_color": "#D4AF37",
+    "bottom_scrim": true,
+    "border_frame": true
   },
   "zenfolio": {
-    "username": "your_zenfolio_username_or_email",
+    "enabled": true,
+    "username": "your_zenfolio_username",
     "password": "your_zenfolio_password",
-    "master_group_url": "https://www.yourdomain.com/headshots2026",
-    "master_group_id": null
-  },
-  "sms": {
-    "enabled": false,
-    "rate_limit_seconds": 6.0,
-    "browser_profile_dir": "data/browser_profile"
+    "gallery_url": "https://www.zenfolio.com/telis/e/p143105713",
+    "gallery_id": 143105713,
+    "upload_variant": "framed"
   },
   "paths": {
-    "tether_ingest_dir": "shoot_folders/01_Tether_Ingest",
-    "ready_to_deliver_dir": "shoot_folders/03_Ready_To_Deliver",
+    "originals_dir": "shoot_folders/originals",
+    "framed_dir": "shoot_folders/framed",
     "database_file": "data/booth.db"
   }
 }

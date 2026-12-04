@@ -1,467 +1,1368 @@
 import sqlite3
-from datetime import datetime
-from typing import Optional, List, Dict, Any
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
 from src.config import config
 
-def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(config.database_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    return conn
+CONSUMABLES_PAUSE_REASONS = frozenset({"tray_empty", "ribbon_empty", "tray_and_ribbon_empty"})
+AUTO_RESUMABLE_PAUSE_REASONS = frozenset(
+    {"tray_empty", "ribbon_empty", "tray_and_ribbon_empty", "printer_error", ""}
+)
+MAX_ZENFOLIO_ATTEMPTS = 3
 
-import re
 
-def normalize_phone_number(raw_phone: Optional[str]) -> str:
-    """
-    Normalizes phone input into standard international format (+1XXXXXXXXXX for US).
-    """
-    if not raw_phone:
-        return ""
-    digits = re.sub(r'\D', '', str(raw_phone))
-    if len(digits) == 10:
-        return f"+1{digits}"
-    elif len(digits) == 11 and digits.startswith("1"):
-        return f"+{digits}"
-    elif digits:
-        return f"+{digits}" if not raw_phone.strip().startswith("+") else raw_phone.strip()
+def utc_now_iso() -> str:
+    """Returns current UTC timestamp in ISO-8601 format (YYYY-MM-DDTHH:MM:SSZ)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _consumables_pause_reason(tray_remaining: int, ribbon_remaining: int) -> str:
+    if tray_remaining <= 0 and ribbon_remaining <= 0:
+        return "tray_and_ribbon_empty"
+    if tray_remaining <= 0:
+        return "tray_empty"
+    if ribbon_remaining <= 0:
+        return "ribbon_empty"
     return ""
 
+
+def _row_to_booth_state(row: sqlite3.Row) -> Dict[str, Any]:
+    data = dict(row)
+    data["queue_paused"] = bool(data["queue_paused"])
+    data["zenfolio_enabled"] = bool(data["zenfolio_enabled"])
+    return data
+
+
+@contextmanager
+def get_connection() -> Iterator[sqlite3.Connection]:
+    """Yields a SQLite connection with explicit close on exit.
+
+    Uses isolation_level=None (autocommit) so BEGIN IMMEDIATE transactions
+    and PRAGMA statements execute without implicit transaction conflicts.
+    """
+    db_path = config.database_path
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _immediate_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Acquires an exclusive SQLite write lock up front (BEGIN IMMEDIATE)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 def init_db() -> None:
+    """Explicitly initializes tables, indexes, journal mode, and singleton booth_state."""
     with get_connection() as conn:
-        cursor = conn.cursor()
-        
-        # Table: attendees
-        cursor.execute("""
-        CREATE TABLE IF NOT EXISTS attendees (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            first_name TEXT NOT NULL,
-            last_name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            phone TEXT,
-            organization TEXT,
-            title TEXT,
-            source TEXT DEFAULT 'google_forms',
-            notes TEXT,
-            zenfolio_gallery_id INTEGER,
-            zenfolio_gallery_url TEXT,
-            zenfolio_upload_url TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError:
+            # Fallback for virtual filesystems (e.g., Google Drive streaming mounts)
+            conn.execute("PRAGMA journal_mode = TRUNCATE")
+
+        with _immediate_tx(conn):
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS print_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_number INTEGER NOT NULL UNIQUE,
+                    filename TEXT NOT NULL,
+                    original_path TEXT NOT NULL,
+                    framed_path TEXT NOT NULL,
+                    orientation TEXT NOT NULL DEFAULT 'landscape',
+                    copies_requested INTEGER NOT NULL DEFAULT 0,
+                    copies_printed INTEGER NOT NULL DEFAULT 0,
+                    print_status TEXT NOT NULL DEFAULT 'pending_copies',
+                    zenfolio_status TEXT NOT NULL DEFAULT 'skipped',
+                    zenfolio_photo_id INTEGER,
+                    zenfolio_original_photo_id INTEGER,
+                    zenfolio_attempts INTEGER NOT NULL DEFAULT 0,
+                    zenfolio_error TEXT,
+                    error_message TEXT,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_print_jobs_print_status_id
+                ON print_jobs (print_status, id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_print_jobs_zenfolio_status_id
+                ON print_jobs (zenfolio_status, id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS booth_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    tray_remaining INTEGER NOT NULL DEFAULT 18,
+                    ribbon_remaining INTEGER NOT NULL DEFAULT 54,
+                    total_prints_tonight INTEGER NOT NULL DEFAULT 0,
+                    queue_paused INTEGER NOT NULL DEFAULT 0,
+                    pause_reason TEXT NOT NULL DEFAULT '',
+                    zenfolio_enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_sequences (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    last_job_number INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO booth_state (
+                    id, tray_remaining, ribbon_remaining, total_prints_tonight,
+                    queue_paused, pause_reason, zenfolio_enabled, updated_at
+                ) VALUES (1, ?, ?, 0, 0, '', ?, ?)
+                """,
+                (
+                    config.tray_capacity,
+                    config.ribbon_capacity,
+                    1 if config.zenfolio_enabled_default else 0,
+                    now,
+                ),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO job_sequences (id, last_job_number) VALUES (1, 0)"
+            )
+
+
+def _fetch_booth_state_tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+    row = conn.execute("SELECT * FROM booth_state WHERE id = 1").fetchone()
+    if row is None:
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO booth_state (
+                id, tray_remaining, ribbon_remaining, total_prints_tonight,
+                queue_paused, pause_reason, zenfolio_enabled, updated_at
+            ) VALUES (1, ?, ?, 0, 0, '', ?, ?)
+            """,
+            (
+                config.tray_capacity,
+                config.ribbon_capacity,
+                1 if config.zenfolio_enabled_default else 0,
+                now,
+            ),
         )
-        """)
-        
-        # Ensure autoincrement starts at 1001 for clean 4-digit IDs
-        cursor.execute("""
-        INSERT INTO sqlite_sequence (name, seq) 
-        SELECT 'attendees', 1000 
-        WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'attendees')
-        """)
-        
-        # Table: sessions
-        cursor.execute("""
-        CREATE TABLE IF NOT EXISTS sessions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            attendee_id INTEGER NOT NULL,
-            session_number INTEGER DEFAULT 1,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            is_active INTEGER DEFAULT 1,
-            FOREIGN KEY (attendee_id) REFERENCES attendees(id) ON DELETE CASCADE
-        )
-        """)
-        
-        # Table: delivery_records
-        cursor.execute("""
-        CREATE TABLE IF NOT EXISTS delivery_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            attendee_id INTEGER NOT NULL,
-            filename TEXT NOT NULL,
-            file_path TEXT,
-            zenfolio_photo_id INTEGER,
-            status TEXT DEFAULT 'QUEUED', -- QUEUED, UPLOADED, SENT, FAILED, HELD
-            error_message TEXT,
-            retry_count INTEGER DEFAULT 0,
-            uploaded_at TIMESTAMP,
-            delivered_at TIMESTAMP,
-            sms_status TEXT DEFAULT 'NOT_PROVIDED', -- NOT_PROVIDED, QUEUED, SENT, FAILED, DISABLED
-            sms_delivered_at TIMESTAMP,
-            sms_error_message TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (attendee_id) REFERENCES attendees(id) ON DELETE CASCADE
-        )
-        """)
+        row = conn.execute("SELECT * FROM booth_state WHERE id = 1").fetchone()
+    return _row_to_booth_state(row)
 
-        # Migration helper: ensure SMS columns exist if upgrading existing db
-        cursor.execute("PRAGMA table_info(delivery_records)")
-        existing_cols = [r["name"] for r in cursor.fetchall()]
-        if "sms_status" not in existing_cols:
-            cursor.execute("ALTER TABLE delivery_records ADD COLUMN sms_status TEXT DEFAULT 'NOT_PROVIDED'")
-        if "sms_delivered_at" not in existing_cols:
-            cursor.execute("ALTER TABLE delivery_records ADD COLUMN sms_delivered_at TIMESTAMP")
-        if "sms_error_message" not in existing_cols:
-            cursor.execute("ALTER TABLE delivery_records ADD COLUMN sms_error_message TEXT")
-        
-        # Table: system_state
-        cursor.execute("""
-        CREATE TABLE IF NOT EXISTS system_state (
-            key TEXT PRIMARY KEY,
-            value TEXT,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """)
-        
-        # Default state
-        cursor.execute("INSERT OR IGNORE INTO system_state (key, value) VALUES ('active_attendee_id', '')")
-        cursor.execute("INSERT OR IGNORE INTO system_state (key, value) VALUES ('last_google_sync', '')")
-        conn.commit()
 
-# --- Attendee Operations ---
-
-def get_or_create_attendee(
-    first_name: str,
-    last_name: str,
-    email: str,
-    organization: str = "",
-    title: str = "",
-    phone: str = "",
-    source: str = "google_forms"
-) -> Dict[str, Any]:
-    first_name = first_name.strip()
-    last_name = last_name.strip()
-    email = email.strip().lower()
-    organization = organization.strip()
-    title = title.strip()
-    phone = normalize_phone_number(phone)
-
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM attendees WHERE email = ?", (email,))
-        row = cursor.fetchone()
-        
-        if row:
-            # Update existing attendee if info changed
-            cursor.execute("""
-            UPDATE attendees 
-            SET first_name = ?, last_name = ?, organization = ?, title = ?, phone = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """, (first_name or row["first_name"], last_name or row["last_name"], organization or row["organization"], title or row["title"], phone or row["phone"], row["id"]))
-            conn.commit()
-            cursor.execute("SELECT * FROM attendees WHERE id = ?", (row["id"],))
-            return dict(cursor.fetchone())
-        else:
-            cursor.execute("""
-            INSERT INTO attendees (first_name, last_name, email, phone, organization, title, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (first_name, last_name, email, phone, organization, title, source))
-            attendee_id = cursor.lastrowid
-            
-            # Create Session #1
-            cursor.execute("""
-            INSERT INTO sessions (attendee_id, session_number, is_active)
-            VALUES (?, 1, 1)
-            """, (attendee_id,))
-            conn.commit()
-            
-            cursor.execute("SELECT * FROM attendees WHERE id = ?", (attendee_id,))
-            return dict(cursor.fetchone())
-
-def search_attendees(query: str = "", filter_type: str = "all", limit: int = 40) -> List[Dict[str, Any]]:
-    query_str = f"%{query.strip()}%"
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        
-        where_clause = "(a.first_name LIKE ? OR a.last_name LIKE ? OR (a.first_name || ' ' || a.last_name) LIKE ? OR a.email LIKE ? OR a.organization LIKE ? OR CAST(a.id AS TEXT) LIKE ?)"
-        
-        order_clause = "a.first_name COLLATE NOCASE ASC, a.last_name COLLATE NOCASE ASC"
-        
-        if filter_type == "unshot":
-            where_clause += " AND (SELECT COUNT(*) FROM delivery_records WHERE attendee_id = a.id) = 0"
-            order_clause = "a.id DESC"
-        elif filter_type == "delivered":
-            where_clause += " AND (SELECT COUNT(*) FROM delivery_records WHERE attendee_id = a.id AND status = 'SENT') > 0"
-            order_clause = "(SELECT COALESCE(MAX(d.delivered_at), MAX(d.created_at)) FROM delivery_records d WHERE d.attendee_id = a.id) DESC"
-        else:
-            order_clause = "a.first_name COLLATE NOCASE ASC, a.last_name COLLATE NOCASE ASC"
-
-        sql = f"""
-        SELECT a.*, 
-               (SELECT COUNT(*) FROM delivery_records WHERE attendee_id = a.id) as photo_count,
-               (SELECT COUNT(*) FROM sessions WHERE attendee_id = a.id) as session_count
-        FROM attendees a
-        WHERE {where_clause}
-        ORDER BY {order_clause}
-        LIMIT ?
+def _requeue_paused_jobs_tx(conn: sqlite3.Connection, now: str) -> None:
+    conn.execute(
         """
-        cursor.execute(sql, (query_str, query_str, query_str, query_str, query_str, query_str, limit))
-        return [dict(r) for r in cursor.fetchall()]
+        UPDATE print_jobs
+        SET print_status = 'queued', error_message = NULL, updated_at = ?
+        WHERE print_status IN ('paused', 'failed')
+          AND copies_printed < copies_requested
+        """,
+        (now,),
+    )
 
-def get_all_attendees_export_data() -> List[Dict[str, Any]]:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-        SELECT a.id, a.first_name, a.last_name, a.email, a.phone, a.organization, a.title, a.source,
-               a.zenfolio_gallery_url,
-               (SELECT COUNT(*) FROM sessions WHERE attendee_id = a.id) as session_count,
-               (SELECT COUNT(*) FROM delivery_records WHERE attendee_id = a.id) as total_photos,
-               (SELECT status FROM delivery_records WHERE attendee_id = a.id ORDER BY id DESC LIMIT 1) as latest_email_status,
-               (SELECT sms_status FROM delivery_records WHERE attendee_id = a.id ORDER BY id DESC LIMIT 1) as latest_sms_status,
-               a.created_at
-        FROM attendees a
-        ORDER BY a.id ASC
-        """)
-        return [dict(r) for r in cursor.fetchall()]
 
-def get_attendee_by_id(attendee_id: int) -> Optional[Dict[str, Any]]:
+# --- Job Creation & Queries ---
+
+
+def allocate_next_job_number() -> int:
+    """Atomically allocates a strictly increasing job_number across concurrent ingests."""
     with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM attendees WHERE id = ?", (attendee_id,))
-        row = cursor.fetchone()
+        with _immediate_tx(conn):
+            seq_row = conn.execute(
+                "SELECT last_job_number FROM job_sequences WHERE id = 1"
+            ).fetchone()
+            seq_val = int(seq_row["last_job_number"]) if seq_row else 0
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(job_number), 0) AS max_jn FROM print_jobs"
+            ).fetchone()
+            max_jn = int(max_row["max_jn"]) if max_row else 0
+            next_num = max(seq_val, max_jn) + 1
+            conn.execute(
+                """
+                INSERT INTO job_sequences (id, last_job_number)
+                VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET last_job_number = excluded.last_job_number
+                """,
+                (next_num,),
+            )
+            return next_num
+
+
+def create_print_job(
+    job_number: int,
+    filename: str,
+    original_path: str,
+    framed_path: str,
+    orientation: str = "landscape",
+    label: str = "",
+    auto_confirm_digital: bool = False,
+) -> Dict[str, Any]:
+    """Inserts a newly ingested keeper (awaiting copies or auto-confirmed Digital Only)."""
+    now = utc_now_iso()
+    clean_orientation = "portrait" if str(orientation).lower() == "portrait" else "landscape"
+    clean_label = (label or "").strip()
+    print_status = "completed" if auto_confirm_digital else "pending_copies"
+    zenfolio_status = "pending" if auto_confirm_digital else "skipped"
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            cur = conn.execute(
+                """
+                INSERT INTO print_jobs (
+                    job_number, filename, original_path, framed_path, orientation,
+                    copies_requested, copies_printed, print_status, zenfolio_status,
+                    label, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(job_number),
+                    filename,
+                    str(original_path),
+                    str(framed_path),
+                    clean_orientation,
+                    print_status,
+                    zenfolio_status,
+                    clean_label,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO job_sequences (id, last_job_number)
+                VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    last_job_number = MAX(job_sequences.last_job_number, excluded.last_job_number)
+                """,
+                (int(job_number),),
+            )
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return dict(row)
+
+
+def get_job(job_id: int) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone()
         return dict(row) if row else None
 
-def get_attendee_by_email(email: str) -> Optional[Dict[str, Any]]:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM attendees WHERE email = ? COLLATE NOCASE", (email.strip(),))
-        row = cursor.fetchone()
-        return dict(row) if row else None
 
-def update_attendee_zenfolio(attendee_id: int, gallery_id: int, gallery_url: str, upload_url: str) -> None:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-        UPDATE attendees 
-        SET zenfolio_gallery_id = ?, zenfolio_gallery_url = ?, zenfolio_upload_url = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        """, (gallery_id, gallery_url, upload_url, attendee_id))
-        conn.commit()
-
-# --- Active Subject State Machine ---
-
-def set_active_attendee(attendee_id: Optional[int]) -> Optional[Dict[str, Any]]:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        val = str(attendee_id) if attendee_id else ""
-        cursor.execute("""
-        INSERT INTO system_state (key, value, updated_at)
-        VALUES ('active_attendee_id', ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
-        """, (val,))
-        conn.commit()
-    return get_active_attendee()
-
-def get_active_attendee() -> Optional[Dict[str, Any]]:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT value FROM system_state WHERE key = 'active_attendee_id'")
-        row = cursor.fetchone()
-        if row and row["value"]:
-            try:
-                attendee_id = int(row["value"])
-                return get_attendee_by_id(attendee_id)
-            except ValueError:
-                return None
-    return None
-
-def create_new_session_for_attendee(attendee_id: int) -> int:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT MAX(session_number) as max_seq FROM sessions WHERE attendee_id = ?", (attendee_id,))
-        row = cursor.fetchone()
-        next_seq = (row["max_seq"] or 0) + 1
-        
-        cursor.execute("UPDATE sessions SET is_active = 0 WHERE attendee_id = ?", (attendee_id,))
-        cursor.execute("""
-        INSERT INTO sessions (attendee_id, session_number, is_active)
-        VALUES (?, ?, 1)
-        """, (attendee_id, next_seq))
-        conn.commit()
-        return next_seq
-
-# --- Delivery & Outbox Ledger ---
-
-def record_delivery_queued(attendee_id: int, filename: str, file_path: str = "") -> int:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute("""
-        INSERT INTO delivery_records (attendee_id, filename, file_path, status, created_at)
-        VALUES (?, ?, ?, 'QUEUED', ?)
-        """, (attendee_id, filename, file_path, now))
-        conn.commit()
-        return cursor.lastrowid
-
-def update_delivery_status(
-    delivery_id: int, 
-    status: str, 
-    zenfolio_photo_id: Optional[int] = None, 
-    error_message: Optional[str] = None
-) -> None:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        if status == 'UPLOADED':
-            cursor.execute("""
-            UPDATE delivery_records 
-            SET status = ?, zenfolio_photo_id = ?, uploaded_at = ?, error_message = NULL
-            WHERE id = ?
-            """, (status, zenfolio_photo_id, now, delivery_id))
-        elif status == 'SENT':
-            cursor.execute("""
-            UPDATE delivery_records 
-            SET status = ?, delivered_at = ?, error_message = NULL
-            WHERE id = ?
-            """, (status, now, delivery_id))
-        elif status == 'FAILED':
-            cursor.execute("""
-            UPDATE delivery_records 
-            SET status = ?, error_message = ?, retry_count = retry_count + 1
-            WHERE id = ?
-            """, (status, error_message, delivery_id))
-        else:
-            cursor.execute("UPDATE delivery_records SET status = ? WHERE id = ?", (status, delivery_id))
-        conn.commit()
-
-def update_delivery_sms_status(
-    delivery_id: int, 
-    sms_status: str, 
-    error_message: Optional[str] = None
-) -> None:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if sms_status == 'SENT':
-            cursor.execute("""
-            UPDATE delivery_records 
-            SET sms_status = ?, sms_delivered_at = ?, sms_error_message = NULL
-            WHERE id = ?
-            """, (sms_status, now, delivery_id))
-        elif sms_status == 'FAILED':
-            cursor.execute("""
-            UPDATE delivery_records 
-            SET sms_status = ?, sms_error_message = ?
-            WHERE id = ?
-            """, (sms_status, error_message, delivery_id))
-        else:
-            cursor.execute("UPDATE delivery_records SET sms_status = ? WHERE id = ?", (sms_status, delivery_id))
-        conn.commit()
-
-def has_attendee_received_delivery(attendee_id: int) -> bool:
-    """
-    Checks if an email/delivery notice has already been successfully sent to this attendee.
-    Prevents duplicate emails when exporting multiple photos or uploading re-edits.
-    """
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT 1 FROM delivery_records WHERE attendee_id = ? AND status = 'SENT' LIMIT 1",
-            (attendee_id,)
-        )
-        return cursor.fetchone() is not None
-
-def get_pending_deliveries() -> List[Dict[str, Any]]:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-        SELECT d.*, a.first_name, a.last_name, a.email, a.phone, a.organization, a.zenfolio_gallery_url, a.zenfolio_upload_url
-        FROM delivery_records d
-        JOIN attendees a ON d.attendee_id = a.id
-        WHERE d.status IN ('QUEUED', 'UPLOADED', 'FAILED')
-        ORDER BY d.created_at ASC
-        """)
-        return [dict(r) for r in cursor.fetchall()]
-
-def get_recent_deliveries(limit: int = 50) -> List[Dict[str, Any]]:
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-        SELECT d.*, a.first_name, a.last_name, a.email, a.phone, a.organization, a.zenfolio_gallery_url
-        FROM delivery_records d
-        JOIN attendees a ON d.attendee_id = a.id
-        ORDER BY d.created_at DESC
+def list_jobs(limit: int = 100, include_discarded: bool = False) -> List[Dict[str, Any]]:
+    """Lists jobs with active prints pinned at top so Digital-Only uploads never bury queued prints."""
+    where_clause = "" if include_discarded else "WHERE print_status != 'discarded'"
+    sql = f"""
+        SELECT * FROM print_jobs
+        {where_clause}
+        ORDER BY
+            CASE
+                WHEN print_status = 'printing' THEN 0
+                WHEN print_status IN ('queued', 'paused') THEN 1
+                WHEN print_status = 'failed' THEN 2
+                ELSE 3
+            END ASC,
+            CASE
+                WHEN print_status IN ('printing', 'queued', 'paused') THEN id
+                ELSE -id
+            END ASC
         LIMIT ?
-        """, (limit,))
-        return [dict(r) for r in cursor.fetchall()]
-
-def get_grouped_recent_deliveries(limit: int = 35) -> List[Dict[str, Any]]:
-    """
-    Returns recent deliveries grouped by unique Attendee (1 card per person),
-    with aggregated status and detailed individual photo files/statuses.
     """
     with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-        SELECT 
-            a.id as attendee_id,
-            a.first_name,
-            a.last_name,
-            a.email,
-            a.phone,
-            a.organization,
-            a.zenfolio_gallery_url,
-            MAX(d.created_at) as latest_created_at,
-            MAX(d.delivered_at) as latest_delivered_at,
-            COUNT(d.id) as total_photos,
-            SUM(CASE WHEN d.status = 'SENT' THEN 1 ELSE 0 END) as sent_count,
-            SUM(CASE WHEN d.status = 'FAILED' THEN 1 ELSE 0 END) as failed_count,
-            SUM(CASE WHEN d.status IN ('QUEUED', 'UPLOADED') THEN 1 ELSE 0 END) as pending_count
-        FROM delivery_records d
-        JOIN attendees a ON d.attendee_id = a.id
-        GROUP BY a.id
-        ORDER BY MAX(COALESCE(d.delivered_at, d.created_at)) DESC
-        LIMIT ?
-        """, (limit,))
-        
-        attendees = [dict(r) for r in cursor.fetchall()]
-        
-        for att in attendees:
-            cursor.execute("""
-            SELECT id, filename, status, error_message, created_at, delivered_at
-            FROM delivery_records
-            WHERE attendee_id = ?
+        rows = conn.execute(sql, (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_pending_copies_jobs() -> List[Dict[str, Any]]:
+    """Returns unconfirmed keepers waiting for operator copy count in FIFO order."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM print_jobs
+            WHERE print_status = 'pending_copies'
             ORDER BY id ASC
-            """, (att["attendee_id"],))
-            att["photos"] = [dict(p) for p in cursor.fetchall()]
-            
-        return attendees
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
 
-def get_stats() -> Dict[str, Any]:
+
+# --- Operator Job Mutations ---
+
+
+def confirm_job(
+    job_id: int, copies: int, label: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Confirms a pending_copies job for 0 (Digital Only) or 1..6 prints and queues Zenfolio sync."""
+    copies_int = int(copies)
+    if copies_int < 0 or copies_int > 6:
+        raise ValueError("copies must be between 0 and 6")
+
+    now = utc_now_iso()
     with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) as count FROM attendees")
-        total_attendees = cursor.fetchone()["count"]
-        
-        cursor.execute("SELECT COUNT(*) as count FROM delivery_records WHERE status = 'SENT'")
-        sent_deliveries = cursor.fetchone()["count"]
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if row["print_status"] != "pending_copies":
+                raise ValueError(
+                    f"Job #{row['job_number']} is '{row['print_status']}' and cannot be confirmed"
+                )
 
-        cursor.execute("SELECT COUNT(DISTINCT attendee_id) as count FROM delivery_records WHERE status = 'SENT'")
-        clients_shot = cursor.fetchone()["count"]
-        
-        cursor.execute("SELECT COUNT(*) as count FROM delivery_records WHERE status IN ('QUEUED', 'UPLOADED')")
-        pending_deliveries = cursor.fetchone()["count"]
-        
-        cursor.execute("SELECT COUNT(*) as count FROM delivery_records WHERE status = 'FAILED'")
-        failed_deliveries = cursor.fetchone()["count"]
+            new_print_status = "completed" if copies_int == 0 else "queued"
+            new_label = row["label"] if label is None else label.strip()
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET copies_requested = ?,
+                    print_status = ?,
+                    zenfolio_status = 'pending',
+                    label = ?,
+                    error_message = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (copies_int, new_print_status, new_label, now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
 
-        cursor.execute("SELECT COUNT(*) as count FROM delivery_records WHERE sms_status = 'SENT'")
-        sent_sms = cursor.fetchone()["count"]
-        
-        cursor.execute("SELECT value FROM system_state WHERE key = 'last_google_sync'")
-        row = cursor.fetchone()
-        last_sync = row["value"] if row else "Never"
-        
-        return {
-            "total_attendees": total_attendees,
-            "clients_shot": clients_shot,
-            "total_photos": sent_deliveries,
-            "sent_deliveries": sent_deliveries,
-            "sent_sms": sent_sms,
-            "pending_deliveries": pending_deliveries,
-            "failed_deliveries": failed_deliveries,
-            "last_google_sync": last_sync
-        }
 
-# Initialize tables on import
-init_db()
+def confirm_group_burst(
+    primary_job_id: int,
+    copies: int,
+    digital_only_job_ids: Optional[List[int]] = None,
+    label: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically confirms one primary keeper (0..6 copies) and marks sibling keepers Digital Only."""
+    copies_int = int(copies)
+    if copies_int < 0 or copies_int > 6:
+        raise ValueError("copies must be between 0 and 6")
+
+    now = utc_now_iso()
+    clean_label = label.strip() if label is not None else None
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            primary_row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (primary_job_id,)
+            ).fetchone()
+            if primary_row is None:
+                return {"primary_job": None, "digital_jobs": []}
+            if primary_row["print_status"] != "pending_copies":
+                raise ValueError(
+                    f"Job #{primary_row['job_number']} is '{primary_row['print_status']}' and cannot be confirmed"
+                )
+
+            primary_status = "completed" if copies_int == 0 else "queued"
+            primary_label = primary_row["label"] if clean_label is None else clean_label
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET copies_requested = ?,
+                    print_status = ?,
+                    zenfolio_status = 'pending',
+                    label = ?,
+                    error_message = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (copies_int, primary_status, primary_label, now, primary_job_id),
+            )
+            primary_dict = dict(
+                conn.execute(
+                    "SELECT * FROM print_jobs WHERE id = ?", (primary_job_id,)
+                ).fetchone()
+            )
+
+            digital_jobs: List[Dict[str, Any]] = []
+            seen = {int(primary_job_id)}
+            for raw_jid in digital_only_job_ids or []:
+                jid = int(raw_jid)
+                if jid in seen:
+                    continue
+                seen.add(jid)
+                row = conn.execute(
+                    "SELECT * FROM print_jobs WHERE id = ?", (jid,)
+                ).fetchone()
+                if row is None or row["print_status"] != "pending_copies":
+                    continue
+                existing_label = (row["label"] or "").strip()
+                eff_label = (
+                    clean_label
+                    if (clean_label and not existing_label)
+                    else row["label"]
+                )
+                conn.execute(
+                    """
+                    UPDATE print_jobs
+                    SET copies_requested = 0,
+                        print_status = 'completed',
+                        zenfolio_status = 'pending',
+                        label = ?,
+                        error_message = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (eff_label, now, jid),
+                )
+                updated_dig = conn.execute(
+                    "SELECT * FROM print_jobs WHERE id = ?", (jid,)
+                ).fetchone()
+                digital_jobs.append(dict(updated_dig))
+
+            return {"primary_job": primary_dict, "digital_jobs": digital_jobs}
+
+
+def confirm_all_pending_digital(label: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Atomically confirms all pending_copies jobs as 0-copy Digital Only for Zenfolio upload."""
+    now = utc_now_iso()
+    clean_label = label.strip() if label is not None else ""
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            rows = conn.execute(
+                """
+                SELECT * FROM print_jobs
+                WHERE print_status = 'pending_copies'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            if not rows:
+                return []
+
+            updated_ids: List[int] = []
+            for row in rows:
+                jid = int(row["id"])
+                existing_label = (row["label"] or "").strip()
+                eff_label = (
+                    clean_label
+                    if (clean_label and not existing_label)
+                    else row["label"]
+                )
+                conn.execute(
+                    """
+                    UPDATE print_jobs
+                    SET copies_requested = 0,
+                        print_status = 'completed',
+                        zenfolio_status = 'pending',
+                        label = ?,
+                        error_message = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (eff_label, now, jid),
+                )
+                updated_ids.append(jid)
+
+            placeholders = ",".join("?" for _ in updated_ids)
+            updated_rows = conn.execute(
+                f"SELECT * FROM print_jobs WHERE id IN ({placeholders}) ORDER BY id ASC",
+                tuple(updated_ids),
+            ).fetchall()
+            return [dict(r) for r in updated_rows]
+
+
+def discard_job(job_id: int) -> Optional[Dict[str, Any]]:
+    """Marks a keeper as discarded so it is neither printed nor uploaded to Zenfolio."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET copies_requested = copies_printed,
+                    print_status = 'discarded',
+                    zenfolio_status = 'skipped',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def update_job_label(job_id: int, label: str) -> Optional[Dict[str, Any]]:
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE print_jobs SET label = ?, updated_at = ? WHERE id = ?",
+                ((label or "").strip(), now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def reprint_job(job_id: int, additional_copies: int = 1) -> Optional[Dict[str, Any]]:
+    """Adds additional print copies to a confirmed job and re-queues if finished/cancelled/failed."""
+    add_int = int(additional_copies)
+    if add_int < 1:
+        raise ValueError("additional_copies must be at least 1")
+
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if row["print_status"] == "discarded":
+                raise ValueError("Cannot reprint a discarded job")
+            if row["print_status"] == "pending_copies":
+                raise ValueError("Job must be confirmed before reprinting")
+
+            new_requested = int(row["copies_requested"]) + add_int
+            cur_status = row["print_status"]
+            if cur_status in ("completed", "cancelled", "failed"):
+                new_status = "queued"
+            elif cur_status == "paused":
+                state = _fetch_booth_state_tx(conn)
+                new_status = "paused" if state["queue_paused"] else "queued"
+            else:
+                new_status = cur_status
+
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET copies_requested = ?,
+                    print_status = ?,
+                    error_message = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_requested, new_status, now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def cancel_job(job_id: int) -> Optional[Dict[str, Any]]:
+    """Cancels remaining copies of a job.
+
+    - pending_copies -> discarded + zenfolio_status='skipped'
+    - queued | paused | failed -> copies_requested=copies_printed, print_status='cancelled'
+      (leaves zenfolio_status intact)
+    - printing -> caps copies_requested to copies_printed + 1 so no further copies start;
+      PrintWorker completes final status via mark_job_print_cancelled_unprinted() or
+      record_copy_printed(..., cancelled=True).
+    """
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+
+            status = row["print_status"]
+            if status == "pending_copies":
+                conn.execute(
+                    """
+                    UPDATE print_jobs
+                    SET copies_requested = 0,
+                        print_status = 'discarded',
+                        zenfolio_status = 'skipped',
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, job_id),
+                )
+            elif status in ("queued", "paused", "failed"):
+                conn.execute(
+                    """
+                    UPDATE print_jobs
+                    SET copies_requested = copies_printed,
+                        print_status = 'cancelled',
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, job_id),
+                )
+            elif status == "printing":
+                capped = min(int(row["copies_requested"]), int(row["copies_printed"]) + 1)
+                conn.execute(
+                    """
+                    UPDATE print_jobs
+                    SET copies_requested = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (capped, now, job_id),
+                )
+
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+# --- Print Worker Operations ---
+
+
+def recover_orphaned_print_jobs() -> int:
+    """Recovers jobs left in 'printing' after an unexpected crash/restart."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            cur1 = conn.execute(
+                """
+                UPDATE print_jobs
+                SET print_status = 'completed', updated_at = ?
+                WHERE print_status = 'printing'
+                  AND copies_printed >= copies_requested
+                """,
+                (now,),
+            )
+            cur2 = conn.execute(
+                """
+                UPDATE print_jobs
+                SET print_status = 'queued', updated_at = ?
+                WHERE print_status = 'printing'
+                  AND copies_printed < copies_requested
+                """,
+                (now,),
+            )
+            return int(cur1.rowcount) + int(cur2.rowcount)
+
+
+def peek_next_printable_job() -> Optional[Dict[str, Any]]:
+    """Returns the next job with remaining copies, prioritizing printing -> queued -> paused."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM print_jobs
+            WHERE print_status IN ('queued', 'printing', 'paused')
+              AND copies_printed < copies_requested
+            ORDER BY CASE print_status
+                WHEN 'printing' THEN 0
+                WHEN 'queued' THEN 1
+                ELSE 2
+            END, id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def check_and_gate_consumables(job_id: int) -> Tuple[bool, str, Dict[str, Any]]:
+    """Pre-copy atomic gate checking queue pause and tray/ribbon counts.
+
+    Returns (can_print, reason, booth_state).
+    """
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            state = _fetch_booth_state_tx(conn)
+            job = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if job is None:
+                return False, "job_not_found", state
+
+            if job["print_status"] in ("cancelled", "discarded", "completed"):
+                return False, f"job_{job['print_status']}", state
+
+            if int(job["copies_printed"]) >= int(job["copies_requested"]):
+                conn.execute(
+                    "UPDATE print_jobs SET print_status = 'completed', updated_at = ? WHERE id = ?",
+                    (now, job_id),
+                )
+                return False, "job_completed", state
+
+            if state["queue_paused"]:
+                if job["print_status"] == "printing":
+                    conn.execute(
+                        "UPDATE print_jobs SET print_status = 'paused', updated_at = ? WHERE id = ?",
+                        (now, job_id),
+                    )
+                return False, state["pause_reason"] or "manual", state
+
+            empty_reason = _consumables_pause_reason(
+                int(state["tray_remaining"]), int(state["ribbon_remaining"])
+            )
+            if empty_reason:
+                conn.execute(
+                    """
+                    UPDATE booth_state
+                    SET queue_paused = 1, pause_reason = ?, updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (empty_reason, now),
+                )
+                conn.execute(
+                    "UPDATE print_jobs SET print_status = 'paused', updated_at = ? WHERE id = ?",
+                    (now, job_id),
+                )
+                state = _fetch_booth_state_tx(conn)
+                return False, empty_reason, state
+
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET print_status = 'printing', error_message = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, job_id),
+            )
+            return True, "ok", state
+
+
+def record_copy_printed(job_id: int, cancelled: bool = False) -> Dict[str, Any]:
+    """Atomically commits 1 printed sheet, decrements tray/ribbon, and auto-pauses if depleted."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            job = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if job is None:
+                raise ValueError(f"Job {job_id} not found")
+
+            state = _fetch_booth_state_tx(conn)
+            new_printed = int(job["copies_printed"]) + 1
+            new_tray = max(0, int(state["tray_remaining"]) - 1)
+            new_ribbon = max(0, int(state["ribbon_remaining"]) - 1)
+            new_total = int(state["total_prints_tonight"]) + 1
+
+            if cancelled:
+                new_requested = new_printed
+                new_status = "cancelled"
+            else:
+                new_requested = int(job["copies_requested"])
+                new_status = "completed" if new_printed >= new_requested else "printing"
+
+            empty_reason = _consumables_pause_reason(new_tray, new_ribbon)
+            if empty_reason:
+                new_paused = 1
+                new_pause_reason = empty_reason
+                if new_status == "printing":
+                    new_status = "paused"
+            else:
+                new_paused = 1 if state["queue_paused"] else 0
+                new_pause_reason = state["pause_reason"]
+                if new_paused and new_status == "printing":
+                    new_status = "paused"
+
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET copies_printed = ?,
+                    copies_requested = ?,
+                    print_status = ?,
+                    error_message = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_printed, new_requested, new_status, now, job_id),
+            )
+            conn.execute(
+                """
+                UPDATE booth_state
+                SET tray_remaining = ?,
+                    ribbon_remaining = ?,
+                    total_prints_tonight = ?,
+                    queue_paused = ?,
+                    pause_reason = ?,
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (new_tray, new_ribbon, new_total, new_paused, new_pause_reason, now),
+            )
+            if empty_reason:
+                conn.execute(
+                    """
+                    UPDATE print_jobs
+                    SET print_status = 'paused', updated_at = ?
+                    WHERE print_status = 'printing' AND id != ?
+                    """,
+                    (now, job_id),
+                )
+
+            updated_job = dict(
+                conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone()
+            )
+            updated_state = _fetch_booth_state_tx(conn)
+            return {"job": updated_job, "booth_state": updated_state}
+
+
+def mark_job_print_cancelled_unprinted(job_id: int) -> Optional[Dict[str, Any]]:
+    """Cancels a job aborted before hardware intake (0 sheets charged; Zenfolio intact)."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET copies_requested = copies_printed,
+                    print_status = 'cancelled',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def pause_on_printer_error(
+    job_id: int, error_msg: str, fatal: bool = False
+) -> Dict[str, Any]:
+    """Pauses the queue with 'printer_error' and marks the active job paused or failed."""
+    now = utc_now_iso()
+    job_status = "failed" if fatal else "paused"
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET print_status = ?, error_message = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (job_status, error_msg, now, job_id),
+            )
+            conn.execute(
+                """
+                UPDATE booth_state
+                SET queue_paused = 1, pause_reason = 'printer_error', updated_at = ?
+                WHERE id = 1
+                """,
+                (now,),
+            )
+            job_row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            updated_job = dict(job_row) if job_row else None
+            updated_state = _fetch_booth_state_tx(conn)
+            return {"job": updated_job, "booth_state": updated_state}
+
+
+# --- Booth State & Consumables ---
+
+
+def get_booth_state() -> Dict[str, Any]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM booth_state WHERE id = 1").fetchone()
+        if row is None:
+            with _immediate_tx(conn):
+                return _fetch_booth_state_tx(conn)
+        return _row_to_booth_state(row)
+
+
+def set_queue_paused(paused: bool, reason: str = "manual") -> Dict[str, Any]:
+    """Pauses or resumes the print queue. Rejects resume with ValueError if depleted."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            state = _fetch_booth_state_tx(conn)
+            if paused:
+                conn.execute(
+                    """
+                    UPDATE booth_state
+                    SET queue_paused = 1, pause_reason = ?, updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (reason or "manual", now),
+                )
+            else:
+                empty_reason = _consumables_pause_reason(
+                    int(state["tray_remaining"]), int(state["ribbon_remaining"])
+                )
+                if empty_reason:
+                    raise ValueError(
+                        f"Cannot resume queue while consumables are empty ({empty_reason})"
+                    )
+                conn.execute(
+                    """
+                    UPDATE booth_state
+                    SET queue_paused = 0, pause_reason = '', updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now,),
+                )
+                _requeue_paused_jobs_tx(conn, now)
+            return _fetch_booth_state_tx(conn)
+
+
+def reload_tray(capacity: Optional[int] = None) -> Dict[str, Any]:
+    """Resets tray_remaining and auto-resumes only if ribbon > 0 and not manually paused."""
+    new_tray = config.tray_capacity if capacity is None else max(0, int(capacity))
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            state = _fetch_booth_state_tx(conn)
+            ribbon = int(state["ribbon_remaining"])
+            cur_paused = bool(state["queue_paused"])
+            cur_reason = str(state["pause_reason"] or "")
+
+            requeue = False
+            if cur_paused and cur_reason == "manual":
+                new_paused = 1
+                new_reason = "manual"
+            elif new_tray <= 0:
+                new_paused = 1
+                new_reason = _consumables_pause_reason(new_tray, ribbon)
+            elif ribbon <= 0:
+                new_paused = 1
+                new_reason = "ribbon_empty"
+            elif cur_reason in AUTO_RESUMABLE_PAUSE_REASONS:
+                new_paused = 0
+                new_reason = ""
+                requeue = True
+            else:
+                new_paused = 1 if cur_paused else 0
+                new_reason = cur_reason
+
+            conn.execute(
+                """
+                UPDATE booth_state
+                SET tray_remaining = ?, queue_paused = ?, pause_reason = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (new_tray, new_paused, new_reason, now),
+            )
+            if requeue:
+                _requeue_paused_jobs_tx(conn, now)
+            return _fetch_booth_state_tx(conn)
+
+
+def swap_ribbon(capacity: Optional[int] = None) -> Dict[str, Any]:
+    """Resets ribbon_remaining and auto-resumes only if tray > 0 and not manually paused."""
+    new_ribbon = config.ribbon_capacity if capacity is None else max(0, int(capacity))
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            state = _fetch_booth_state_tx(conn)
+            tray = int(state["tray_remaining"])
+            cur_paused = bool(state["queue_paused"])
+            cur_reason = str(state["pause_reason"] or "")
+
+            requeue = False
+            if cur_paused and cur_reason == "manual":
+                new_paused = 1
+                new_reason = "manual"
+            elif new_ribbon <= 0:
+                new_paused = 1
+                new_reason = _consumables_pause_reason(tray, new_ribbon)
+            elif tray <= 0:
+                new_paused = 1
+                new_reason = "tray_empty"
+            elif cur_reason in AUTO_RESUMABLE_PAUSE_REASONS:
+                new_paused = 0
+                new_reason = ""
+                requeue = True
+            else:
+                new_paused = 1 if cur_paused else 0
+                new_reason = cur_reason
+
+            conn.execute(
+                """
+                UPDATE booth_state
+                SET ribbon_remaining = ?, queue_paused = ?, pause_reason = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (new_ribbon, new_paused, new_reason, now),
+            )
+            if requeue:
+                _requeue_paused_jobs_tx(conn, now)
+            return _fetch_booth_state_tx(conn)
+
+
+def set_consumables(
+    tray: Optional[int] = None, ribbon: Optional[int] = None
+) -> Dict[str, Any]:
+    """Manually sets tray_remaining and/or ribbon_remaining counts."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            state = _fetch_booth_state_tx(conn)
+            new_tray = int(state["tray_remaining"]) if tray is None else max(0, int(tray))
+            new_ribbon = int(state["ribbon_remaining"]) if ribbon is None else max(0, int(ribbon))
+            cur_paused = bool(state["queue_paused"])
+            cur_reason = str(state["pause_reason"] or "")
+
+            requeue = False
+            empty_reason = _consumables_pause_reason(new_tray, new_ribbon)
+            if empty_reason:
+                new_paused = 1
+                new_reason = "manual" if (cur_paused and cur_reason == "manual") else empty_reason
+            elif cur_paused and cur_reason in CONSUMABLES_PAUSE_REASONS:
+                new_paused = 0
+                new_reason = ""
+                requeue = True
+            else:
+                new_paused = 1 if cur_paused else 0
+                new_reason = cur_reason
+
+            conn.execute(
+                """
+                UPDATE booth_state
+                SET tray_remaining = ?, ribbon_remaining = ?,
+                    queue_paused = ?, pause_reason = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (new_tray, new_ribbon, new_paused, new_reason, now),
+            )
+            if requeue:
+                _requeue_paused_jobs_tx(conn, now)
+            return _fetch_booth_state_tx(conn)
+
+
+def reset_event_session() -> Dict[str, Any]:
+    """Resets booth consumables and tonight's print counter for a new event."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            _fetch_booth_state_tx(conn)
+            conn.execute(
+                """
+                UPDATE booth_state
+                SET tray_remaining = ?,
+                    ribbon_remaining = ?,
+                    total_prints_tonight = 0,
+                    queue_paused = 0,
+                    pause_reason = '',
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (config.tray_capacity, config.ribbon_capacity, now),
+            )
+            return _fetch_booth_state_tx(conn)
+
+
+# --- Zenfolio Worker Operations ---
+
+
+def recover_orphaned_zenfolio_jobs() -> int:
+    """Resets jobs left in 'uploading' after a crash/restart back to 'pending'."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            cur = conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_status = 'pending', updated_at = ?
+                WHERE zenfolio_status = 'uploading'
+                """,
+                (now,),
+            )
+            return int(cur.rowcount)
+
+
+def claim_next_zenfolio_job() -> Optional[Dict[str, Any]]:
+    """Atomically claims the oldest confirmed job pending Zenfolio upload."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                """
+                SELECT * FROM print_jobs
+                WHERE zenfolio_status = 'pending'
+                  AND print_status NOT IN ('pending_copies', 'discarded')
+                ORDER BY id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_status = 'uploading', updated_at = ?
+                WHERE id = ?
+                """,
+                (now, row["id"]),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (row["id"],)
+            ).fetchone()
+            return dict(updated)
+
+
+def save_zenfolio_partial_id(
+    job_id: int,
+    framed_photo_id: Optional[int] = None,
+    original_photo_id: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Persists partial Zenfolio photo IDs for idempotent retry when upload_variant=='both'."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+
+            new_framed_id = (
+                int(framed_photo_id)
+                if framed_photo_id is not None
+                else row["zenfolio_photo_id"]
+            )
+            new_orig_id = (
+                int(original_photo_id)
+                if original_photo_id is not None
+                else row["zenfolio_original_photo_id"]
+            )
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_photo_id = ?,
+                    zenfolio_original_photo_id = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_framed_id, new_orig_id, now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def mark_zenfolio_uploaded(
+    job_id: int,
+    photo_id: Optional[int],
+    original_photo_id: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Marks a job uploaded to Zenfolio and clears any prior upload error."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+
+            final_photo_id = (
+                int(photo_id) if photo_id is not None else row["zenfolio_photo_id"]
+            )
+            final_orig_id = (
+                int(original_photo_id)
+                if original_photo_id is not None
+                else row["zenfolio_original_photo_id"]
+            )
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_status = 'uploaded',
+                    zenfolio_photo_id = ?,
+                    zenfolio_original_photo_id = ?,
+                    zenfolio_error = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (final_photo_id, final_orig_id, now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def requeue_zenfolio_transient(job_id: int, error_msg: str) -> Optional[Dict[str, Any]]:
+    """Returns a job to 'pending' on transient network/offline error without burning attempts."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_status = 'pending',
+                    zenfolio_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (error_msg, now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def increment_zenfolio_attempts(job_id: int, error_msg: str) -> int:
+    """Increments zenfolio_attempts; resets to 'pending' or marks 'failed' at >= 3 attempts."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT zenfolio_attempts FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return 0
+            attempts = int(row["zenfolio_attempts"]) + 1
+            new_status = "failed" if attempts >= MAX_ZENFOLIO_ATTEMPTS else "pending"
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_attempts = ?,
+                    zenfolio_status = ?,
+                    zenfolio_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (attempts, new_status, error_msg, now, job_id),
+            )
+            return attempts
+
+
+def mark_zenfolio_failed(job_id: int, error_msg: str) -> Optional[Dict[str, Any]]:
+    """Marks a job permanently failed for Zenfolio upload (operator can still Retry Failed)."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            row = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_status = 'failed',
+                    zenfolio_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (error_msg, now, job_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return dict(updated)
+
+
+def retry_failed_zenfolio_jobs() -> int:
+    """Resets all failed Zenfolio jobs back to 'pending' and clears attempt counters."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            cur = conn.execute(
+                """
+                UPDATE print_jobs
+                SET zenfolio_status = 'pending',
+                    zenfolio_attempts = 0,
+                    zenfolio_error = NULL,
+                    updated_at = ?
+                WHERE zenfolio_status = 'failed'
+                  AND print_status NOT IN ('pending_copies', 'discarded')
+                """,
+                (now,),
+            )
+            return int(cur.rowcount)
+
+
+def set_zenfolio_enabled(enabled: bool) -> Dict[str, Any]:
+    now = utc_now_iso()
+    with get_connection() as conn:
+        with _immediate_tx(conn):
+            _fetch_booth_state_tx(conn)
+            conn.execute(
+                """
+                UPDATE booth_state
+                SET zenfolio_enabled = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (1 if enabled else 0, now),
+            )
+            return _fetch_booth_state_tx(conn)
+
+
+def get_zenfolio_counts() -> Dict[str, int]:
+    """Returns counts of confirmed/discarded jobs by zenfolio_status."""
+    counts = {
+        "pending": 0,
+        "uploading": 0,
+        "uploaded": 0,
+        "failed": 0,
+        "skipped": 0,
+    }
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT zenfolio_status, COUNT(*) AS cnt
+            FROM print_jobs
+            WHERE print_status != 'pending_copies'
+            GROUP BY zenfolio_status
+            """
+        ).fetchall()
+        for r in rows:
+            status = r["zenfolio_status"]
+            if status in counts:
+                counts[status] = int(r["cnt"])
+    return counts
+
+
+def get_remaining_print_copies() -> int:
+    """Returns total remaining copies across all active queued/printing/paused jobs."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT COALESCE(SUM(copies_requested - copies_printed), 0) AS rem
+            FROM print_jobs
+            WHERE print_status IN ('queued', 'printing', 'paused')
+              AND copies_printed < copies_requested
+            """
+        ).fetchone()
+        return int(row["rem"]) if row else 0

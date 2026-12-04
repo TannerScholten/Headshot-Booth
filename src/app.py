@@ -1,76 +1,84 @@
-import os
+"""
+Party Print Booth — FastAPI Application & Operator HUD Server
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional, Dict, Any, List
-from fastapi import FastAPI, Request, Form, HTTPException, File, UploadFile, BackgroundTasks
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from typing import Any, Dict, List, Optional
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-import sys
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
-import ctypes
 
-from src.config import config, PROJECT_ROOT
-from src import db
-from src.google_forms_sync import forms_sync, submit_walkin_to_google_form
-from src.delivery_watcher import process_exported_photo, delivery_watcher
-from src.ingest_watcher import ingest_watcher
-from src.email_service import email_service
-from src.sms_service import sms_service
+from src import db  # noqa: E402
+from src.compositor import get_overlay_status, process_keeper_bytes  # noqa: E402
+from src.config import PROJECT_ROOT, config  # noqa: E402
+from src.print_worker import print_worker  # noqa: E402
+from src.zenfolio_worker import zenfolio_worker  # noqa: E402
 
-from contextlib import asynccontextmanager
+logger = logging.getLogger("party_booth.app")
 
-# Windows Power Management flags
+# Windows Power Management flags (ES_DISPLAY_REQUIRED keeps 15.6" HUD awake)
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
-ES_AWAYMODE_REQUIRED = 0x00000040
+ES_DISPLAY_REQUIRED = 0x00000002
 
-def set_windows_power_stay_awake(enable: bool = True):
-    """Prevents Windows laptop from sleeping or suspending USB tether during booth downtime."""
+
+def set_windows_power_stay_awake(enable: bool = True) -> None:
+    """Prevent Windows laptop display sleep and USB-C tether/printer suspension."""
     if sys.platform == "win32":
         try:
             if enable:
-                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)
+                ctypes.windll.kernel32.SetThreadExecutionState(
+                    ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                )
             else:
                 ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
-        except Exception as e:
-            print(f"[PowerManagement] Notice: {e}")
+        except Exception as exc:
+            logger.warning("Windows stay-awake call notice: %s", exc)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
+    config.ensure_directories()
     db.init_db()
+    db.recover_orphaned_print_jobs()
+    db.recover_orphaned_zenfolio_jobs()
+
     set_windows_power_stay_awake(True)
-    forms_sync.start_background_poller()
-    delivery_watcher.start()
-    ingest_watcher.start()
-    sms_service.start_worker()
-    print("[System] Background workers, SMS dispatcher, and Windows USB stay-awake active.")
-    
-    yield
-    
-    # Shutdown
-    forms_sync.stop_background_poller()
-    delivery_watcher.stop()
-    ingest_watcher.stop()
-    sms_service.stop_worker()
-    set_windows_power_stay_awake(False)
-    
-    # Cleanly checkpoint SQLite WAL log before exit
+    print_worker.start()
+    zenfolio_worker.start()
+    logger.info("Party Print Booth workers and Windows display/USB stay-awake active.")
+
     try:
-        with db.get_connection() as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            conn.commit()
-    except Exception as e:
-        print(f"[Shutdown] WAL Checkpoint error: {e}")
-    print("[System] Clean shutdown completed.")
+        yield
+    finally:
+        print_worker.stop(timeout=5.0)
+        zenfolio_worker.stop(timeout=5.0)
+        set_windows_power_stay_awake(False)
+        try:
+            with db.get_connection() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.commit()
+        except Exception as exc:
+            logger.warning("SQLite WAL checkpoint notice on shutdown: %s", exc)
+        logger.info("Party Print Booth shutdown complete.")
 
-app = FastAPI(title="Headshot Booth & Delivery System", version="1.0.0", lifespan=lifespan)
 
-# Mount static and template directories
+app = FastAPI(title="Party Print Booth", version="2.0.0", lifespan=lifespan)
+
 static_dir = PROJECT_ROOT / "static"
 templates_dir = PROJECT_ROOT / "templates"
 static_dir.mkdir(parents=True, exist_ok=True)
@@ -79,372 +87,344 @@ templates_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 templates = Jinja2Templates(directory=str(templates_dir))
 
-# --- Web UI Routes ---
+
+# --- Request Models ---
+
+class ConfirmJobRequest(BaseModel):
+    copies: int = Field(..., ge=0, le=6)
+    label: Optional[str] = None
+
+
+class ConfirmBatchRequest(BaseModel):
+    primary_job_id: int
+    copies: int = Field(..., ge=0, le=6)
+    digital_only_job_ids: List[int] = Field(default_factory=list)
+    label: Optional[str] = None
+
+
+class ConfirmAllDigitalRequest(BaseModel):
+    label: Optional[str] = None
+
+
+class LabelUpdateRequest(BaseModel):
+    label: str = ""
+
+
+class ReprintRequest(BaseModel):
+    copies: int = Field(1, ge=1, le=6)
+
+
+class ConsumablesSetRequest(BaseModel):
+    tray: Optional[int] = Field(None, ge=0, le=100)
+    ribbon: Optional[int] = Field(None, ge=0, le=200)
+
+
+class ZenfolioToggleRequest(BaseModel):
+    enabled: Optional[bool] = None
+
+
+# --- Helpers ---
+
+def _resolve_project_file(path_str: str) -> Path:
+    p = Path(path_str)
+    return p if p.is_absolute() else (PROJECT_ROOT / p)
+
+
+def _build_hud_state() -> Dict[str, Any]:
+    booth_state = db.get_booth_state()
+    pending_copies_jobs = db.get_pending_copies_jobs()
+    jobs = db.list_jobs(limit=60, include_discarded=False)
+    remaining_copies = db.get_remaining_print_copies()
+
+    pw_status = print_worker.get_status()
+    active_elapsed = float(pw_status.get("active_copy_elapsed", 0.0) or 0.0)
+    sec_per_print = float(getattr(config, "seconds_per_print", 41.0))
+    queue_eta_seconds = float(print_worker.compute_queue_eta_seconds(remaining_copies))
+
+    printer_info = {
+        **pw_status,
+        "name": pw_status.get("printer_name", getattr(config, "printer_name", "Canon SELPHY CP1500")),
+        "dry_run": bool(pw_status.get("dry_run", getattr(config, "dry_run", False))),
+        "tray_capacity": int(getattr(config, "tray_capacity", 18)),
+        "ribbon_capacity": int(getattr(config, "ribbon_capacity", 54)),
+        "seconds_per_print": sec_per_print,
+        "active_copy_elapsed": active_elapsed,
+    }
+
+    zf_summary = zenfolio_worker.get_status()
+    overlays = get_overlay_status(config)
+
+    return {
+        "event_name": config.event_name,
+        "booth_state": booth_state,
+        "printer": printer_info,
+        "overlays": overlays,
+        "remaining_copies": remaining_copies,
+        "queue_eta_seconds": queue_eta_seconds,
+        "pending_copies_jobs": pending_copies_jobs,
+        "latest_keeper": pending_copies_jobs[0] if pending_copies_jobs else (jobs[0] if jobs else None),
+        "jobs": jobs,
+        "zenfolio_summary": zf_summary,
+    }
+
+
+# --- Web UI & Health Routes ---
 
 @app.get("/", response_class=HTMLResponse)
-async def index_hud(request: Request):
-    active = db.get_active_attendee()
-    stats = db.get_stats()
-    recent_attendees = db.search_attendees("", limit=15)
+async def hud_index(request: Request):
     return templates.TemplateResponse(
         request=request,
         name="hud.html",
-        context={
-            "event_name": config.event_name,
-            "active_attendee": active,
-            "stats": stats,
-            "recent_attendees": recent_attendees,
-            "auto_send_emails": config.auto_send_emails,
-            "sms_enabled": config.sms_enabled
-        }
+        context={"event_name": config.event_name},
     )
 
-@app.get("/templates-editor", response_class=HTMLResponse)
-async def template_editor(request: Request):
-    content = email_service.get_template_content()
-    active = db.get_active_attendee() or {
-        "first_name": "Jane",
-        "last_name": "Smith",
-        "organization": "Acme Global",
-        "title": "Director of Communications",
-        "email": "jane.smith@example.com",
-        "zenfolio_gallery_url": "https://www.tannereli.com/p829497399"
-    }
-    _, preview_html, _ = email_service.render_email(active, content)
-    return templates.TemplateResponse(
-        request=request,
-        name="template_editor.html",
-        context={
-            "event_name": config.event_name,
-            "template_content": content,
-            "preview_html": preview_html,
-            "sample_attendee": active
-        }
-    )
 
-# --- JSON API Endpoints ---
-
-class WalkInRequest(BaseModel):
-    first_name: str
-    last_name: str
-    email: str
-    organization: Optional[str] = ""
-    title: Optional[str] = ""
-    phone: Optional[str] = ""
-
-@app.get("/api/active")
-async def api_get_active():
+@app.get("/api/health")
+async def api_health():
     return {
-        "active": db.get_active_attendee(),
-        "stats": db.get_stats()
+        "status": "ok",
+        "event_name": config.event_name,
+        "dry_run": bool(getattr(config, "dry_run", False)),
     }
 
-@app.post("/api/active/clear")
-@app.delete("/api/active")
-async def api_clear_active():
-    db.set_active_attendee(None)
-    return {"status": "success", "active": None}
 
-@app.post("/api/active/{attendee_id}")
-async def api_set_active(attendee_id: int):
-    attendee = db.get_attendee_by_id(attendee_id)
-    if not attendee:
-        raise HTTPException(status_code=404, detail="Attendee not found")
-    active = db.set_active_attendee(attendee_id)
-    return {"status": "success", "active": active}
+@app.get("/api/state")
+async def api_state():
+    return await run_in_threadpool(_build_hud_state)
 
-@app.post("/api/session/new/{attendee_id}")
-async def api_new_session(attendee_id: int):
-    new_seq = db.create_new_session_for_attendee(attendee_id)
-    db.set_active_attendee(attendee_id)
-    return {"status": "success", "session_number": new_seq, "active": db.get_active_attendee()}
 
-@app.post("/api/attendee/{attendee_id}/resend-email")
-async def api_resend_email(attendee_id: int):
-    attendee = db.get_attendee_by_id(attendee_id)
-    if not attendee:
-        raise HTTPException(status_code=404, detail="Attendee not found")
-    success, msg = email_service.send_delivery_email(attendee)
-    if success:
-        return {"status": "success", "message": f"Gallery link successfully resent to {attendee['email']}!"}
-    else:
-        raise HTTPException(status_code=500, detail=f"Failed to resend email: {msg}")
+# --- Lightroom Keeper Ingest & Preview ---
 
-@app.get("/api/search")
-async def api_search(q: str = "", filter_type: str = "all"):
-    results = db.search_attendees(q, filter_type=filter_type, limit=35)
-    return {"results": results}
-
-@app.post("/api/walkin")
-async def api_walkin(data: WalkInRequest, background_tasks: BackgroundTasks):
-    attendee = db.get_or_create_attendee(
-        first_name=data.first_name,
-        last_name=data.last_name,
-        email=data.email,
-        organization=data.organization or "",
-        title=data.title or "",
-        phone=data.phone or "",
-        source="walk_in"
-    )
-    # Set as active subject immediately on HUD
-    db.set_active_attendee(attendee["id"])
-
-    # Push to Google Form in background for permanent long-term records
-    background_tasks.add_task(
-        submit_walkin_to_google_form,
-        first_name=data.first_name,
-        last_name=data.last_name,
-        email=data.email,
-        phone=data.phone or "",
-        organization=data.organization or "",
-        title=data.title or ""
-    )
-
-    return {"status": "success", "attendee": attendee}
-
-@app.post("/api/sync")
-async def api_sync_google():
-    synced, total, msg = forms_sync.fetch_and_sync()
-    return {
-        "status": "success" if synced >= 0 else "error",
-        "synced": synced,
-        "total": total,
-        "message": msg,
-        "stats": db.get_stats()
-    }
-
-@app.get("/api/stats")
-async def api_stats():
-    return db.get_stats()
-
-@app.get("/api/outbox")
-async def api_outbox():
-    return {
-        "pending": db.get_pending_deliveries(),
-        "recent": db.get_grouped_recent_deliveries(limit=35)
-    }
-
-@app.post("/api/outbox/send-batch")
-async def api_send_batch():
-    pending = db.get_pending_deliveries()
-    sent_count = 0
-    failures = []
-    
-    for item in pending:
-        attendee = db.get_attendee_by_id(item["attendee_id"])
-        if attendee:
-            success, msg = email_service.send_delivery_email(attendee)
-            if success:
-                db.update_delivery_status(item["id"], "SENT")
-                sent_count += 1
-            else:
-                db.update_delivery_status(item["id"], "FAILED", error_message=msg)
-                failures.append(f"{attendee.get('first_name')}: {msg}")
-
-    return {
-        "status": "success" if not failures else "partial",
-        "sent_count": sent_count,
-        "failed_count": len(failures),
-        "failures": failures
-    }
-
-@app.post("/api/outbox/retry-failed")
-async def api_retry_failed():
-    with db.get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM delivery_records WHERE status = 'FAILED'")
-        failed_records = [dict(r) for r in cursor.fetchall()]
-
-    if not failed_records:
-        return {"status": "info", "message": "No failed deliveries to retry.", "retried_count": 0}
-
-    retried_count = 0
-    errors = []
-
-    for record in failed_records:
-        attendee = db.get_attendee_by_id(record["attendee_id"])
-        if attendee:
-            success, msg = email_service.send_delivery_email(attendee)
-            if success:
-                db.update_delivery_status(record["id"], "SENT")
-                retried_count += 1
-            else:
-                db.update_delivery_status(record["id"], "FAILED", error_message=msg)
-                errors.append(f"{attendee.get('first_name')}: {msg}")
-
-    return {
-        "status": "success" if not errors else "partial",
-        "retried_count": retried_count,
-        "failed_count": len(errors),
-        "errors": errors,
-        "message": f"Retried {retried_count} failed delivery notice(s)."
-    }
-
-# --- Lightroom Plugin Delivery Endpoint ---
-
-@app.post("/api/deliver")
-async def api_deliver_from_lr(
-    file: Optional[UploadFile] = File(None),
-    file_path: Optional[str] = Form(None),
-    attendee_id: Optional[int] = Form(None),
-    attendee_email: Optional[str] = Form(None)
+@app.post("/api/ingest-keeper")
+async def api_ingest_keeper(
+    file: UploadFile = File(...),
+    label: Optional[str] = Form(""),
+    export_mode: Optional[str] = Form("hud_review"),
 ):
-    """
-    Lightroom plugin calls this endpoint to deliver a rendered keeper photo.
-    """
-    # 1. Resolve Attendee
-    target_attendee = None
-    if attendee_id:
-        target_attendee = db.get_attendee_by_id(attendee_id)
-    elif attendee_email:
-        target_attendee = db.get_attendee_by_email(attendee_email)
-    
-    if not target_attendee:
-        target_attendee = db.get_active_attendee()
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded JPEG file is empty.")
 
-    if not target_attendee:
-        raise HTTPException(
-            status_code=400, 
-            detail="No active attendee selected in booth HUD, and no attendee ID provided."
+    original_filename = file.filename or "keeper.jpg"
+    auto_digital = (export_mode or "hud_review").strip().lower() == "digital_only"
+
+    def _process_and_insert() -> Dict[str, Any]:
+        job_number = db.allocate_next_job_number()
+        result = process_keeper_bytes(
+            raw_bytes=raw_bytes,
+            original_filename=original_filename,
+            job_number=job_number,
+            cfg=config,
+        )
+        return db.create_print_job(
+            job_number=result.job_number,
+            filename=result.filename,
+            original_path=result.original_path,
+            framed_path=result.framed_path,
+            orientation=result.orientation,
+            label=(label or "").strip(),
+            auto_confirm_digital=auto_digital,
         )
 
-    # 2. Resolve File
-    saved_path = None
-    filename = "keeper.jpg"
+    try:
+        job = await run_in_threadpool(_process_and_insert)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if file:
-        filename = file.filename or "keeper.jpg"
-        save_dir = config.ready_to_deliver_dir
-        save_dir.mkdir(parents=True, exist_ok=True)
-        saved_path = save_dir / filename
-        with open(saved_path, "wb") as buffer:
-            content = await file.read()
-            buffer.write(content)
-    elif file_path:
-        saved_path = Path(file_path)
-        filename = saved_path.name
+    if auto_digital:
+        zenfolio_worker.wake()
 
-    if not saved_path or not saved_path.exists():
-        raise HTTPException(status_code=400, detail=f"Image file not accessible at: {file_path}")
-
-    # 3. Process delivery
-    success, message = process_exported_photo(target_attendee["id"], saved_path, filename)
-    
-    # Reload attendee to return updated gallery URL
-    updated_att = db.get_attendee_by_id(target_attendee["id"])
-    
     return {
-        "success": success,
-        "message": message,
-        "attendee_id": target_attendee["id"],
-        "attendee_name": f"{target_attendee['first_name']} {target_attendee['last_name']}",
-        "gallery_url": updated_att.get("zenfolio_gallery_url") if updated_att else ""
+        "success": True,
+        "job_id": job["id"],
+        "job_number": job["job_number"],
+        "filename": job["filename"],
+        "orientation": job["orientation"],
+        "export_mode": "digital_only" if auto_digital else "hud_review",
+        "job": job,
     }
 
-# --- Email Template Endpoints ---
 
-class TemplateUpdateRequest(BaseModel):
-    content: str
+@app.get("/api/jobs/{job_id}/preview")
+async def api_job_preview(job_id: int, type: str = "framed"):
+    job = await run_in_threadpool(db.get_job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
 
-@app.post("/api/templates/save")
-async def api_save_template(data: TemplateUpdateRequest):
-    email_service.save_template_content(data.content)
-    return {"status": "success", "message": "Email template saved successfully."}
+    raw_path = job["original_path"] if type == "original" else job["framed_path"]
+    file_path = _resolve_project_file(raw_path)
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Preview file not found on disk")
 
-@app.post("/api/templates/preview")
-async def api_preview_template(data: TemplateUpdateRequest):
-    active = db.get_active_attendee() or {
-        "first_name": "Jane",
-        "last_name": "Smith",
-        "organization": "Acme Global",
-        "title": "Director of Communications",
-        "email": "jane.smith@example.com",
-        "zenfolio_gallery_url": "https://www.tannereli.com/p829497399"
-    }
-    subject, html, _ = email_service.render_email(active, data.content)
-    return {"subject": subject, "html": html}
-
-class SendTestEmailRequest(BaseModel):
-    recipient_email: str
-    content: Optional[str] = None
-
-@app.post("/api/templates/send-test")
-async def api_send_test_email(data: SendTestEmailRequest):
-    if not data.recipient_email or "@" not in data.recipient_email:
-        raise HTTPException(status_code=400, detail="Invalid email address.")
-    
-    sample_attendee = {
-        "first_name": "Test",
-        "last_name": "Recipient",
-        "organization": "Conference Demo",
-        "title": "VIP Attendee",
-        "email": data.recipient_email.strip(),
-        "zenfolio_gallery_url": "https://www.tannereli.com/headshots2026"
-    }
-    
-    content = data.content or email_service.get_template_content()
-    success, msg = email_service.send_delivery_email(sample_attendee, template_content=content)
-    if success:
-        return {"status": "success", "message": f"Test email sent successfully to {data.recipient_email}!"}
-    else:
-        return {"status": "error", "message": f"Failed to send test email: {msg}"}
-
-# --- Attendee Roster CSV Export ---
-import io
-import csv
-from fastapi.responses import Response
-
-@app.get("/api/export-roster")
-async def api_export_roster():
-    """
-    Exports a clean CSV summary report of all attendees, keeper photos, and delivery statuses.
-    """
-    rows = db.get_all_attendees_export_data()
-    
-    output = io.StringIO()
-    writer = csv.writer(output)
-    
-    # Header
-    writer.writerow([
-        "Attendee ID",
-        "First Name",
-        "Last Name",
-        "Email",
-        "Phone",
-        "Organization",
-        "Title",
-        "Intake Source",
-        "Private Gallery URL",
-        "Total Sessions",
-        "Delivered Photos",
-        "Latest Email Status",
-        "Latest SMS Status",
-        "Registration Date"
-    ])
-    
-    for r in rows:
-        writer.writerow([
-            r.get("id"),
-            r.get("first_name"),
-            r.get("last_name"),
-            r.get("email"),
-            r.get("phone") or "",
-            r.get("organization") or "",
-            r.get("title") or "",
-            r.get("source") or "",
-            r.get("zenfolio_gallery_url") or "",
-            r.get("session_count") or 1,
-            r.get("total_photos") or 0,
-            r.get("latest_email_status") or "PENDING",
-            r.get("latest_sms_status") or "NOT_PROVIDED",
-            r.get("created_at") or ""
-        ])
-    
-    csv_data = output.getvalue()
-    filename = f"Headshot_Booth_Roster_Report_{config.event_name.replace(' ', '_')}.csv"
-    
-    return Response(
-        content=csv_data,
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    return FileResponse(
+        path=str(file_path),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
     )
+
+
+# --- Operator Job Actions ---
+
+@app.post("/api/jobs/confirm-batch")
+async def api_confirm_batch(payload: ConfirmBatchRequest):
+    try:
+        res = await run_in_threadpool(
+            db.confirm_group_burst,
+            payload.primary_job_id,
+            payload.copies,
+            payload.digital_only_job_ids,
+            payload.label,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not res.get("primary_job"):
+        raise HTTPException(status_code=404, detail="Primary job not found")
+
+    zenfolio_worker.wake()
+    if payload.copies > 0:
+        print_worker.wake()
+
+    return {
+        "status": "success",
+        "primary_job": res["primary_job"],
+        "digital_jobs": res["digital_jobs"],
+    }
+
+
+@app.post("/api/jobs/confirm-all-digital")
+async def api_confirm_all_digital(payload: Optional[ConfirmAllDigitalRequest] = Body(default=None)):
+    label = payload.label if payload else None
+    jobs = await run_in_threadpool(db.confirm_all_pending_digital, label)
+    if jobs:
+        zenfolio_worker.wake()
+    return {"status": "success", "jobs": jobs, "count": len(jobs)}
+
+
+@app.post("/api/jobs/{job_id}/confirm")
+async def api_confirm_job(job_id: int, payload: ConfirmJobRequest):
+    try:
+        job = await run_in_threadpool(db.confirm_job, job_id, payload.copies, payload.label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    zenfolio_worker.wake()
+    if payload.copies > 0:
+        print_worker.wake()
+
+    return {"status": "success", "job": job}
+
+
+@app.post("/api/jobs/{job_id}/discard")
+async def api_discard_job(job_id: int):
+    job = await run_in_threadpool(db.discard_job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"status": "success", "job": job}
+
+
+@app.patch("/api/jobs/{job_id}/label")
+async def api_update_job_label(job_id: int, payload: LabelUpdateRequest):
+    job = await run_in_threadpool(db.update_job_label, job_id, payload.label.strip())
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"status": "success", "job": job}
+
+
+@app.post("/api/jobs/{job_id}/reprint")
+async def api_reprint_job(job_id: int, payload: Optional[ReprintRequest] = None):
+    copies = payload.copies if payload else 1
+    try:
+        job = await run_in_threadpool(db.reprint_job, job_id, copies)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    print_worker.wake()
+    return {"status": "success", "job": job}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def api_cancel_job(job_id: int):
+    existing = await run_in_threadpool(db.get_job, job_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    if existing.get("print_status") == "printing":
+        job = await run_in_threadpool(db.cancel_job, job_id)
+        cancel_fn = getattr(print_worker, "cancel_job", None)
+        if callable(cancel_fn):
+            cancel_fn(job_id)
+        return {"status": "success", "cancelling": True, "job": job}
+
+    job = await run_in_threadpool(db.cancel_job, job_id)
+    print_worker.wake()
+    return {"status": "success", "job": job}
+
+
+# --- Printer & Consumables Controls ---
+
+@app.post("/api/printer/pause")
+async def api_printer_pause():
+    state = await run_in_threadpool(db.set_queue_paused, True, "manual")
+    print_worker.wake()
+    return {"status": "success", "booth_state": state}
+
+
+@app.post("/api/printer/resume")
+async def api_printer_resume():
+    try:
+        state = await run_in_threadpool(db.set_queue_paused, False, "")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    print_worker.wake()
+    return {"status": "success", "booth_state": state}
+
+
+@app.post("/api/consumables/reload-tray")
+async def api_reload_tray():
+    state = await run_in_threadpool(db.reload_tray)
+    print_worker.wake()
+    return {"status": "success", "booth_state": state}
+
+
+@app.post("/api/consumables/swap-ribbon")
+async def api_swap_ribbon():
+    state = await run_in_threadpool(db.swap_ribbon)
+    print_worker.wake()
+    return {"status": "success", "booth_state": state}
+
+
+@app.post("/api/consumables/set")
+async def api_set_consumables(payload: ConsumablesSetRequest):
+    state = await run_in_threadpool(db.set_consumables, payload.tray, payload.ribbon)
+    print_worker.wake()
+    return {"status": "success", "booth_state": state}
+
+
+@app.post("/api/session/reset")
+async def api_reset_session():
+    state = await run_in_threadpool(db.reset_event_session)
+    return {"status": "success", "booth_state": state}
+
+
+# --- Zenfolio Controls ---
+
+@app.post("/api/zenfolio/toggle")
+async def api_zenfolio_toggle(payload: Optional[ZenfolioToggleRequest] = None):
+    if payload is not None and payload.enabled is not None:
+        new_enabled = bool(payload.enabled)
+    else:
+        current = await run_in_threadpool(db.get_booth_state)
+        new_enabled = not bool(current.get("zenfolio_enabled", 1))
+
+    summary = await run_in_threadpool(zenfolio_worker.set_enabled, new_enabled)
+    return {"status": "success", "zenfolio_summary": summary}
+
+
+@app.post("/api/zenfolio/retry-failed")
+async def api_zenfolio_retry_failed():
+    requeued = await run_in_threadpool(zenfolio_worker.retry_failed)
+    return {"status": "success", "requeued": requeued}
