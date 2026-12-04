@@ -23,7 +23,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "output_height": 1200,
         "dpi": 300,
         "jpeg_quality": 95,
-        "bleed_shrink_percent": 2.5,
+        "bleed_shrink_percent": 0.0,
         "bleed_shrink_percent_portrait": None,
         "overlay_path": "assets/overlay.png",
         "overlay_portrait_path": "assets/overlay_portrait.png",

@@ -201,9 +201,12 @@
             <div class="roaming-scallop-top" aria-hidden="true"></div>
             <div class="roaming-top">
                 <span class="roaming-badge">✦ PHOTOGRAPHER ROAMING THE PARTY ✦</span>
-                <button class="btn btn-md btn-secondary" onclick="closeRoamingOverlay()">✕ Exit Standby (Esc)</button>
+                <div class="roaming-top-actions">
+                    <button class="btn btn-sm btn-secondary" id="btn-standby-qr-toggle" onclick="toggleStandbyQr()">Show Gallery QR</button>
+                    <button class="btn btn-md btn-secondary" onclick="closeRoamingOverlay()">✕ Exit Standby (Esc)</button>
+                </div>
             </div>
-            <div class="roaming-main">
+            <div class="roaming-main qr-hidden" id="roaming-main">
                 <div class="roaming-copy">
                     <div class="roaming-twinkle-row" aria-hidden="true">
                         <span class="twinkle-mint">✦</span>
@@ -214,15 +217,15 @@
                         <span class="serif-roman">Plaid</span> <span class="serif-italic">Holiday Party</span>
                     </h2>
                     <div class="roaming-date-pill">12 · 04 · 2026</div>
-                    <p class="roaming-subtitle">
-                        Capturing joyful candid moments around the celebration! Scan the keepsake QR code to view and download tonight's full digital gallery right on your phone.
+                    <p class="roaming-subtitle" id="roaming-subtitle-text">
+                        Be right back! Our photographer is mingling around the celebration capturing candid moments. Photo booth prints &amp; portraits will resume shortly!
                     </p>
                     <div class="roaming-live-box">
                         <div class="roaming-print-eta" id="roaming-print-eta">SELPHY Print Station Ready</div>
                         <div class="roaming-ingest-stat" id="roaming-ingest-stat">Keepers tonight: 0</div>
                     </div>
                 </div>
-                <div class="roaming-qr-panel">
+                <div class="roaming-qr-panel hidden" id="roaming-qr-panel">
                     <div class="qr-frame-lg qr-keepsake-frame">
                         <img id="roaming-qr-img" src="/api/gallery-qr.svg" alt="Guest Gallery QR Code">
                     </div>

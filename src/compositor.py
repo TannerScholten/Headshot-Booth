@@ -134,7 +134,7 @@ def is_overlay_orientation_compatible(
 def apply_overlay_with_bleed(
     photo_rgb: Image.Image,
     overlay_img: Image.Image,
-    bleed_shrink_percent: float = 2.5,
+    bleed_shrink_percent: float = 0.0,
 ) -> Image.Image:
     """Alpha-composite an RGBA overlay inset by bleed_shrink_percent per edge.
 
@@ -199,7 +199,7 @@ def _resolve_portrait_bleed_shrink(active_cfg: Any) -> float:
             return clamp_bleed_shrink_percent(float(raw_portrait))
         except (TypeError, ValueError):
             pass
-    return clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 2.5))
+    return clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 0.0))
 
 
 def _probe_single_overlay(
@@ -386,7 +386,7 @@ def process_keeper_bytes(
     if orientation == "landscape":
         target_w, target_h = long_edge, short_edge
         raw_ov = getattr(active_cfg, "overlay_path", "assets/overlay.png")
-        bleed_shrink = clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 2.5))
+        bleed_shrink = clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 0.0))
     else:
         target_w, target_h = short_edge, long_edge
         raw_ov = getattr(active_cfg, "overlay_portrait_path", "assets/overlay_portrait.png")

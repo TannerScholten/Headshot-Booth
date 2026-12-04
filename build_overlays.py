@@ -1,14 +1,16 @@
-"""Generate Anthropologie-inspired whimsical Plaid Holiday keepsake 300-DPI RGBA overlays.
+"""Generate commercial-prepress 300-DPI RGBA Anthropologie x Plaid Holiday keepsake overlays.
 
-Combines official Plaid client assets and palette (#00172E, #02294B, #0B7BBC, #2097D0,
-#10D1B7, #CCCCFF, #FFFFFF; Logo-1-BW.png horizontal & Logo-2-BW.png stacked marks) with
-an elevated, nostalgic, playful Anthropologie-inspired holiday keepsake aesthetic:
-- Editorial serif + charming italic typography (Palatino / Baskerville / Garamond / Georgia)
-- Keepsake postage-stamp scalloped corners & colorful bead-stitch border inside the 3% safe zone
-- Whimsical curved winter botanical sprigs with lavender snow-berries & mid-century starbursts
-- Softly feathered midnight-velvet bottom footer with playful scalloped jewel-tone trim
-- Separate purpose-built layouts for 1800x1200 Landscape and 1200x1800 Portrait (~9.5% compact
-  bottom footer so party outfits remain unobstructed), 100% alpha=0 center & outer bleed rim.
+Engineered for Canon SELPHY CP1500 borderless 4"x6" / 6"x4" dye-sublimation printing
+(1 pt = 4.167 px @ 300 DPI, RP-108 overspray ~47 px long edge / ~25 px short edge):
+- Full-bleed grounded midnight-velvet footer (x = 0..W, y = trim_y..H) so zero raw photo
+  slivers ever appear beneath the ribbon on Zenfolio gallery uploads or physical prints.
+- Prepress safe zones baked directly into 1800x1200 & 1200x1800 canvases (bleed_shrink=0.0):
+  3-sided scalloped bead-stitch portal border at m_outer=64 / m_inner=78 px, and all logos
+  & typography strictly inside pad_x=104 px (0.35") and pad_bottom=62 px (0.21").
+- Print-grade typography & minimum stroke weights (>= 2.5-3.0 px @ 300 DPI = 0.60-0.72 pt):
+  Landscape 52px (12.5 pt) Palatino Bold+Italic title + 32px (7.7 pt) date + Logo-1-BW;
+  Portrait  43px (10.3 pt) Palatino Bold+Italic title + 30px (7.2 pt) date + Logo-2-BW
+  inside a compact <10% height footer so party outfits stay unobstructed.
 
 CLI Usage:
     python build_overlays.py
@@ -137,13 +139,6 @@ def _load_nostalgic_italic_serif(size_px: int) -> ImageFont.FreeTypeFont | Image
     )
 
 
-def _load_editorial_regular_serif(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    return _load_font(
-        ("pala.ttf", "BASKVILL.TTF", "GARA.TTF", "constan.ttf", "georgia.ttf", "DejaVuSerif.ttf"),
-        size_px,
-    )
-
-
 def _load_ui_sans(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return _load_font(
         ("segoeuib.ttf", "segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"),
@@ -204,7 +199,7 @@ def trim_and_tint_logo(
     return rgba.resize((nw, nh), Image.Resampling.LANCZOS)
 
 
-# --- Vector Motifs: Starbursts, Winter Botanicals & Scalloped Keepsake Borders ---
+# --- Vector Motifs: Starbursts, Winter Botanicals & Scalloped Keepsake Portal Border ---
 
 
 def _draw_nostalgic_starburst(
@@ -221,7 +216,7 @@ def _draw_nostalgic_starburst(
     """Mid-century elongated 8-point holiday starburst twinkle."""
     pts: List[Tuple[float, float]] = []
     for i in range(16):
-        ang = i * (math.pi / 8.0) - (math.pi / 2.0)  # i=0 points straight up
+        ang = i * (math.pi / 8.0) - (math.pi / 2.0)
         if i in (0, 8):
             r = r_vert
         elif i in (4, 12):
@@ -233,7 +228,7 @@ def _draw_nostalgic_starburst(
         pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
     draw.polygon(pts, fill=fill_main)
     if fill_core is not None:
-        cr = r_waist * 1.35
+        cr = r_waist * 1.4
         draw.ellipse((cx - cr, cy - cr, cx + cr, cy + cr), fill=fill_core)
 
 
@@ -246,8 +241,9 @@ def _draw_leaf(
     half_width: float,
     fill: Tuple[int, int, int, int],
     vein_fill: Optional[Tuple[int, int, int, int]] = None,
+    vein_width: int = 5,
 ) -> None:
-    """Draw a delicate pointed winter botanical leaf extending from (bx, by)."""
+    """Draw a pointed winter botanical leaf with print-grade >=2.5px center vein."""
     pts: List[Tuple[float, float]] = []
     ca, sa = math.cos(angle_rad), math.sin(angle_rad)
     pa, psa = -sa, ca
@@ -256,7 +252,6 @@ def _draw_leaf(
         rng = range(steps + 1) if side == +1 else range(steps - 1, 0, -1)
         for k in rng:
             t = k / steps
-            # Plump mid-leaf profile tapering gracefully at stem and tip
             bulge = math.sin(t * math.pi) * (1.0 - 0.22 * t)
             along = t * length
             perp = side * half_width * bulge
@@ -265,9 +260,9 @@ def _draw_leaf(
             pts.append((px, py))
     draw.polygon(pts, fill=fill)
     if vein_fill is not None:
-        tx = bx + ca * (length * 0.78)
-        ty = by + sa * (length * 0.78)
-        draw.line([(bx, by), (tx, ty)], fill=vein_fill, width=2)
+        tx = bx + ca * (length * 0.76)
+        ty = by + sa * (length * 0.76)
+        draw.line([(bx, by), (tx, ty)], fill=vein_fill, width=max(5, int(vein_width)))
 
 
 def _quad_bezier(
@@ -289,6 +284,7 @@ def _draw_corner_botanical_cluster(
     sx: int,
     sy: int,
     scale: float,
+    ss: int,
     mint: Tuple[int, int, int, int],
     cyan: Tuple[int, int, int, int],
     cobalt: Tuple[int, int, int, int],
@@ -296,109 +292,106 @@ def _draw_corner_botanical_cluster(
     snow: Tuple[int, int, int, int],
 ) -> None:
     """Whimsical Anthropologie-style winter botanical sprig + snow-berries + starbursts."""
-    # 1. Horizontal-leaning botanical stem arcing gently along top/bottom rail
+    w_stem_main = max(round(3.0 * ss), round(3.0 * scale))
+    w_stem_sub = max(round(2.6 * ss), round(2.6 * scale))
+    w_vein = max(round(2.5 * ss), 5)
+
     p0 = (cx + sx * 14 * scale, cy + sy * 14 * scale)
-    p1_h = (cx + sx * 68 * scale, cy + sy * 6 * scale)
-    p2_h = (cx + sx * 138 * scale, cy + sy * 20 * scale)
+    p1_h = (cx + sx * 70 * scale, cy + sy * 6 * scale)
+    p2_h = (cx + sx * 142 * scale, cy + sy * 21 * scale)
     h_pts = [_quad_bezier(p0, p1_h, p2_h, k / 18.0) for k in range(19)]
-    draw.line(h_pts, fill=_with_alpha(mint, 225), width=max(2, round(2.6 * scale)))
+    draw.line(h_pts, fill=_with_alpha(mint, 235), width=w_stem_main)
 
-    # 2. Vertical-leaning companion sprig arcing gently down/up side rail
-    p1_v = (cx + sx * 6 * scale, cy + sy * 62 * scale)
-    p2_v = (cx + sx * 18 * scale, cy + sy * 122 * scale)
+    p1_v = (cx + sx * 6 * scale, cy + sy * 64 * scale)
+    p2_v = (cx + sx * 19 * scale, cy + sy * 126 * scale)
     v_pts = [_quad_bezier(p0, p1_v, p2_v, k / 18.0) for k in range(19)]
-    draw.line(v_pts, fill=_with_alpha(cyan, 215), width=max(2, round(2.4 * scale)))
+    draw.line(v_pts, fill=_with_alpha(cyan, 228), width=w_stem_sub)
 
-    # Leaves along horizontal sprig
-    vein = _with_alpha(snow, 150)
+    vein = _with_alpha(snow, 175)
     for t_pos, side_sign, l_len, col in [
-        (0.28, +1, 26 * scale, cyan),
-        (0.46, -1, 24 * scale, mint),
-        (0.64, +1, 23 * scale, mint),
-        (0.82, -1, 19 * scale, cobalt),
-        (0.98, 0, 21 * scale, mint),
+        (0.28, +1, 27 * scale, cyan),
+        (0.46, -1, 25 * scale, mint),
+        (0.64, +1, 24 * scale, mint),
+        (0.82, -1, 20 * scale, cobalt),
+        (0.98, 0, 22 * scale, mint),
     ]:
         bx, by = _quad_bezier(p0, p1_h, p2_h, t_pos)
         bx2, by2 = _quad_bezier(p0, p1_h, p2_h, min(1.0, t_pos + 0.04))
         tangent = math.atan2(by2 - by, bx2 - bx)
         ang = tangent + side_sign * sx * sy * 0.68
-        _draw_leaf(draw, bx, by, ang, l_len, l_len * 0.27, _with_alpha(col, 222), vein)
+        _draw_leaf(draw, bx, by, ang, l_len, l_len * 0.29, _with_alpha(col, 232), vein, w_vein)
 
-    # Leaves along vertical sprig
     for t_pos, side_sign, l_len, col in [
-        (0.32, -1, 24 * scale, mint),
-        (0.55, +1, 22 * scale, cyan),
-        (0.78, -1, 19 * scale, cobalt),
-        (0.98, 0, 19 * scale, cyan),
+        (0.32, -1, 25 * scale, mint),
+        (0.55, +1, 23 * scale, cyan),
+        (0.78, -1, 20 * scale, cobalt),
+        (0.98, 0, 20 * scale, cyan),
     ]:
         bx, by = _quad_bezier(p0, p1_v, p2_v, t_pos)
         bx2, by2 = _quad_bezier(p0, p1_v, p2_v, min(1.0, t_pos + 0.04))
         tangent = math.atan2(by2 - by, bx2 - bx)
         ang = tangent + side_sign * sx * sy * 0.68
-        _draw_leaf(draw, bx, by, ang, l_len, l_len * 0.27, _with_alpha(col, 218), vein)
+        _draw_leaf(draw, bx, by, ang, l_len, l_len * 0.29, _with_alpha(col, 228), vein, w_vein)
 
-    # Plump winter snow-berries clustered near the corner stem knot
     berry_offsets = [
-        (12 * scale, 12 * scale, 5.8 * scale, lavender),
-        (23 * scale, 9 * scale, 4.6 * scale, snow),
-        (9 * scale, 23 * scale, 4.6 * scale, mint),
-        (21 * scale, 21 * scale, 3.8 * scale, lavender),
+        (12 * scale, 12 * scale, 6.2 * scale, lavender),
+        (24 * scale, 9 * scale, 5.0 * scale, snow),
+        (9 * scale, 24 * scale, 5.0 * scale, mint),
+        (22 * scale, 22 * scale, 4.2 * scale, lavender),
     ]
     for ox, oy, br, bcol in berry_offsets:
         bcx = cx + sx * ox
         bcy = cy + sy * oy
-        draw.ellipse((bcx - br, bcy - br, bcx + br, bcy + br), fill=_with_alpha(bcol, 245))
-        hr = br * 0.32
+        draw.ellipse((bcx - br, bcy - br, bcx + br, bcy + br), fill=_with_alpha(bcol, 248))
+        hr = br * 0.34
         draw.ellipse(
-            (bcx - br * 0.35 - hr, bcy - br * 0.35 - hr, bcx - br * 0.35 + hr, bcy - br * 0.35 + hr),
-            fill=_with_alpha(snow, 250),
+            (bcx - br * 0.34 - hr, bcy - br * 0.34 - hr, bcx - br * 0.34 + hr, bcy - br * 0.34 + hr),
+            fill=_with_alpha(snow, 252),
         )
 
-    # Nostalgic mid-century holiday starbursts & tiny snow dots tucked into corner pocket
     _draw_nostalgic_starburst(
         draw,
-        cx + sx * 48 * scale,
-        cy + sy * 44 * scale,
-        r_vert=19 * scale,
-        r_horiz=12 * scale,
-        r_diag=6.5 * scale,
-        r_waist=2.4 * scale,
-        fill_main=_with_alpha(snow, 242),
-        fill_core=_with_alpha(mint, 250),
+        cx + sx * 50 * scale,
+        cy + sy * 46 * scale,
+        r_vert=20 * scale,
+        r_horiz=12.5 * scale,
+        r_diag=7.0 * scale,
+        r_waist=2.7 * scale,
+        fill_main=_with_alpha(snow, 246),
+        fill_core=_with_alpha(mint, 252),
     )
     _draw_nostalgic_starburst(
         draw,
-        cx + sx * 102 * scale,
-        cy + sy * 36 * scale,
+        cx + sx * 106 * scale,
+        cy + sy * 38 * scale,
+        r_vert=12 * scale,
+        r_horiz=8.0 * scale,
+        r_diag=4.5 * scale,
+        r_waist=1.9 * scale,
+        fill_main=_with_alpha(lavender, 238),
+    )
+    _draw_nostalgic_starburst(
+        draw,
+        cx + sx * 38 * scale,
+        cy + sy * 94 * scale,
         r_vert=11 * scale,
         r_horiz=7.5 * scale,
-        r_diag=4.0 * scale,
-        r_waist=1.6 * scale,
-        fill_main=_with_alpha(lavender, 232),
-    )
-    _draw_nostalgic_starburst(
-        draw,
-        cx + sx * 36 * scale,
-        cy + sy * 92 * scale,
-        r_vert=10 * scale,
-        r_horiz=7.0 * scale,
-        r_diag=3.6 * scale,
-        r_waist=1.5 * scale,
-        fill_main=_with_alpha(mint, 228),
+        r_diag=4.2 * scale,
+        r_waist=1.8 * scale,
+        fill_main=_with_alpha(mint, 235),
     )
 
-    # Delicate drifting snow-pearl dots
     for dx, dy, dr, dcol in [
-        (74 * scale, 28 * scale, 2.5 * scale, snow),
-        (154 * scale, 18 * scale, 2.6 * scale, lavender),
-        (28 * scale, 68 * scale, 2.3 * scale, snow),
-        (68 * scale, 62 * scale, 2.0 * scale, cyan),
+        (76 * scale, 29 * scale, 2.8 * scale, snow),
+        (158 * scale, 19 * scale, 2.9 * scale, lavender),
+        (29 * scale, 70 * scale, 2.6 * scale, snow),
+        (70 * scale, 64 * scale, 2.4 * scale, cyan),
     ]:
         px, py = cx + sx * dx, cy + sy * dy
-        draw.ellipse((px - dr, py - dr, px + dr, py + dr), fill=_with_alpha(dcol, 220))
+        draw.ellipse((px - dr, py - dr, px + dr, py + dr), fill=_with_alpha(dcol, 228))
 
 
-def _draw_keepsake_scallop_stitch_border(
+def _draw_portal_arch_border(
     draw: ImageDraw.ImageDraw,
     W: int,
     H: int,
@@ -410,79 +403,90 @@ def _draw_keepsake_scallop_stitch_border(
     cyan: Tuple[int, int, int, int],
     cobalt: Tuple[int, int, int, int],
     snow: Tuple[int, int, int, int],
-    footer_top_y: Optional[int] = None,
+    footer_top_y: Optional[int],
 ) -> None:
-    """Postage-stamp double hairline + colorful embroidered bead-stitch border."""
+    """Draw prepress-thick (>=2.5-3.0 px @ 300 DPI) stitch border terminating cleanly at trim_y."""
+    w_outer = round(3.0 * ss)   # 3.0 px @ 300 DPI = 0.72 pt
+    w_inner = round(2.5 * ss)   # 2.5 px @ 300 DPI = 0.60 pt
+    w_stitch = round(2.5 * ss)  # 2.5 px @ 300 DPI = 0.60 pt
+
+    col_outer = _with_alpha(lavender, 224)
+    col_inner = _with_alpha(cyan, 188)
+
     palette_cycle = [
-        _with_alpha(mint, 232),
-        _with_alpha(lavender, 232),
-        _with_alpha(cyan, 228),
-        _with_alpha(cobalt, 225),
+        _with_alpha(mint, 240),
+        _with_alpha(lavender, 240),
+        _with_alpha(cyan, 236),
+        _with_alpha(cobalt, 232),
     ]
 
-    # 1. Outer crisp periwinkle-lavender keepsake border with rounded corners
-    draw.rounded_rectangle(
-        (m_outer, m_outer, W - m_outer, H - m_outer),
-        radius=14 * ss,
-        outline=_with_alpha(lavender, 210),
-        width=2 * ss,
-    )
+    r_out = 16 * ss
+    r_in = 12 * ss
 
-    # 2. Inner delicate cyan-mint frame rule
-    y_inner_bottom = H - m_inner
-    draw.rounded_rectangle(
-        (m_inner, m_inner, W - m_inner, y_inner_bottom),
-        radius=10 * ss,
-        outline=_with_alpha(cyan, 165),
-        width=max(2, round(1.3 * ss)),
-    )
+    if footer_top_y is not None:
+        # 3-sided portal frame grounded cleanly into the full-bleed velvet footer at footer_top_y
+        # Outer portal: left vertical + top rounded corners + top horizontal + right vertical
+        draw.line([(m_outer, footer_top_y), (m_outer, m_outer + r_out)], fill=col_outer, width=w_outer)
+        draw.line([(W - m_outer, m_outer + r_out), (W - m_outer, footer_top_y)], fill=col_outer, width=w_outer)
+        draw.line([(m_outer + r_out, m_outer), (W - m_outer - r_out, m_outer)], fill=col_outer, width=w_outer)
+        draw.arc((m_outer, m_outer, m_outer + 2 * r_out, m_outer + 2 * r_out), start=180, end=270, fill=col_outer, width=w_outer)
+        draw.arc((W - m_outer - 2 * r_out, m_outer, W - m_outer, m_outer + 2 * r_out), start=270, end=360, fill=col_outer, width=w_outer)
 
-    # 3. Playful alternating colorful stitch beads & micro-diamonds between outer and inner rules
+        # Inner portal
+        draw.line([(m_inner, footer_top_y), (m_inner, m_inner + r_in)], fill=col_inner, width=w_inner)
+        draw.line([(W - m_inner, m_inner + r_in), (W - m_inner, footer_top_y)], fill=col_inner, width=w_inner)
+        draw.line([(m_inner + r_in, m_inner), (W - m_inner - r_in, m_inner)], fill=col_inner, width=w_inner)
+        draw.arc((m_inner, m_inner, m_inner + 2 * r_in, m_inner + 2 * r_in), start=180, end=270, fill=col_inner, width=w_inner)
+        draw.arc((W - m_inner - 2 * r_in, m_inner, W - m_inner, m_inner + 2 * r_in), start=270, end=360, fill=col_inner, width=w_inner)
+    else:
+        # Full 4-sided frame when bottom_scrim is disabled (--no-scrim)
+        draw.rounded_rectangle((m_outer, m_outer, W - m_outer, H - m_outer), radius=r_out, outline=col_outer, width=w_outer)
+        draw.rounded_rectangle((m_inner, m_inner, W - m_inner, H - m_inner), radius=r_in, outline=col_inner, width=w_inner)
+
     m_mid = (m_outer + m_inner) / 2.0
-    step_px = 26 * ss
-    corner_pad = 30 * ss
+    step_px = 28 * ss
+    corner_pad = 32 * ss
 
-    # Top & Bottom horizontal bead runs
+    # Top horizontal bead-stitch run (plus bottom run ONLY if --no-scrim)
+    y_horiz_list = [m_mid] if footer_top_y is not None else [m_mid, H - m_mid]
     idx = 0
-    x = m_outer + corner_pad
+    x = float(m_outer + corner_pad)
     while x <= W - m_outer - corner_pad:
         col = palette_cycle[idx % len(palette_cycle)]
-        for y_pos in (m_mid, H - m_mid):
+        for y_pos in y_horiz_list:
             if idx % 2 == 0:
-                r = 2.5 * ss
+                r = 3.1 * ss
                 draw.ellipse((x - r, y_pos - r, x + r, y_pos + r), fill=col)
             else:
-                rx, ry = 4.2 * ss, 2.4 * ss
+                rx, ry = 5.0 * ss, 3.0 * ss
                 draw.polygon([(x, y_pos - ry), (x + rx, y_pos), (x, y_pos + ry), (x - rx, y_pos)], fill=col)
-                # Tiny stitch dash flanking diamond
-                draw.line([(x - 9 * ss, y_pos), (x - 6 * ss, y_pos)], fill=_with_alpha(snow, 150), width=ss)
-                draw.line([(x + 6 * ss, y_pos), (x + 9 * ss, y_pos)], fill=_with_alpha(snow, 150), width=ss)
+                draw.line([(x - 10 * ss, y_pos), (x - 6.5 * ss, y_pos)], fill=_with_alpha(snow, 180), width=w_stitch)
+                draw.line([(x + 6.5 * ss, y_pos), (x + 10 * ss, y_pos)], fill=_with_alpha(snow, 180), width=w_stitch)
         x += step_px
         idx += 1
 
-    # Left & Right vertical bead runs
-    y = m_outer + corner_pad
-    y_stop = (footer_top_y - 12 * ss) if footer_top_y is not None else (H - m_outer - corner_pad)
+    # Left & Right vertical bead-stitch runs stopping cleanly above footer_top_y
+    y = float(m_outer + corner_pad)
+    y_stop = (footer_top_y - 16 * ss) if footer_top_y is not None else (H - m_outer - corner_pad)
     while y <= y_stop:
         col = palette_cycle[idx % len(palette_cycle)]
         for x_pos in (m_mid, W - m_mid):
             if idx % 2 == 0:
-                r = 2.5 * ss
+                r = 3.1 * ss
                 draw.ellipse((x_pos - r, y - r, x_pos + r, y + r), fill=col)
             else:
-                rx, ry = 2.4 * ss, 4.2 * ss
+                rx, ry = 3.0 * ss, 5.0 * ss
                 draw.polygon([(x_pos, y - ry), (x_pos + rx, y), (x_pos, y + ry), (x_pos - rx, y)], fill=col)
+                draw.line([(x_pos, y - 10 * ss), (x_pos, y - 6.5 * ss)], fill=_with_alpha(snow, 180), width=w_stitch)
+                draw.line([(x_pos, y + 6.5 * ss), (x_pos, y + 10 * ss)], fill=_with_alpha(snow, 180), width=w_stitch)
         y += step_px
         idx += 1
 
 
-def _draw_velvet_footer_scrim_and_scallop_trim(
+def _draw_full_bleed_grounded_footer(
     base_img: Image.Image,
     ss: int,
-    m_outer: int,
-    m_inner: int,
-    scrim_height: int,
-    panel_band_height: int,
+    footer_height_px: int,
     scrim_rgba: Tuple[int, int, int, int],
     panel_rgba: Tuple[int, int, int, int],
     mint: Tuple[int, int, int, int],
@@ -490,59 +494,55 @@ def _draw_velvet_footer_scrim_and_scallop_trim(
     cyan: Tuple[int, int, int, int],
     cobalt: Tuple[int, int, int, int],
     snow: Tuple[int, int, int, int],
-    has_border: bool,
 ) -> int:
-    """Render rich #02294B -> #00172E velvet keepsake footer + playful scalloped jewel trim."""
+    """Render full-bleed grounded #02294B -> #00172E velvet footer (x=0..W, y=trim_y..H)."""
     W, H = base_img.size
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     sdraw = ImageDraw.Draw(layer)
 
-    y_band_bottom = H - m_inner if has_border else (H - m_outer)
-    trim_y = H - m_inner - panel_band_height
-    x_band_left = m_inner if has_border else (m_outer + 8 * ss)
-    x_band_right = W - x_band_left
+    trim_y = H - footer_height_px
 
-    # 1. Subtle 20px ambient drop-glow just above the scalloped ribbon (keeps outfits 100% crisp & unhazed!)
-    glow_h = 20 * ss
+    # 1. Subtle 18px ambient transition shadow right above trim_y (zero haze over outfits!)
+    glow_h = 18 * ss
     for gy in range(trim_y - glow_h, trim_y):
         gt = (gy - (trim_y - glow_h)) / max(1, glow_h)
-        g_alpha = round(52 * (gt * gt))
+        g_alpha = round(48 * (gt * gt))
         if g_alpha > 0:
-            sdraw.line([(x_band_left, gy), (x_band_right, gy)], fill=_with_alpha(scrim_rgba, g_alpha), width=1)
+            sdraw.line([(0, gy), (W - 1, gy)], fill=_with_alpha(scrim_rgba, g_alpha), width=1)
 
-    # 2. Rich midnight-velvet keepsake band inside [trim_y .. y_band_bottom] for high-contrast white logo & text
-    band_span = max(1, y_band_bottom - trim_y)
-    for y in range(trim_y, y_band_bottom + 1):
+    # 2. Full-bleed edge-to-edge velvet band (x = 0 .. W-1, y = trim_y .. H-1, alpha 228..248)
+    band_span = max(1, (H - 1) - trim_y)
+    for y in range(trim_y, H):
         bt = (y - trim_y) / band_span
-        alpha = round(212 + 24 * bt)
-        if not has_border and (y_band_bottom - y) < 20 * ss:
-            alpha = round(alpha * ((y_band_bottom - y) / (20.0 * ss)))
-        if alpha <= 0:
-            continue
+        alpha = round(228 + 20 * bt)  # 228 at trim_y -> 248 at y = H - 1
         col = _lerp_rgb(panel_rgba, scrim_rgba, bt, alpha)
-        sdraw.line([(x_band_left, y), (x_band_right, y)], fill=col, width=1)
+        sdraw.line([(0, y), (W - 1, y)], fill=col, width=1)
 
-    # 3. Playful multi-color scalloped ric-rac & jewel-dot trim along trim_y
-    sdraw.line([(x_band_left, trim_y), (x_band_right, trim_y)], fill=_with_alpha(lavender, 185), width=max(2, round(1.3 * ss)))
-    sdraw.line([(x_band_left, trim_y + 3 * ss), (x_band_right, trim_y + 3 * ss)], fill=_with_alpha(cyan, 95), width=max(1, ss))
+    # 3. Print-grade (>=2.5-3.0 px @ 300 DPI) multi-color scalloped ric-rac trim across full width
+    w_rule = round(2.8 * ss)
+    w_sub_rule = round(2.5 * ss)
+    w_scallop = round(2.6 * ss)
+
+    sdraw.line([(0, trim_y), (W - 1, trim_y)], fill=_with_alpha(lavender, 215), width=w_rule)
+    sdraw.line([(0, trim_y + 5 * ss), (W - 1, trim_y + 5 * ss)], fill=_with_alpha(cyan, 125), width=w_sub_rule)
 
     cycle = [
-        _with_alpha(mint, 245),
-        _with_alpha(lavender, 245),
-        _with_alpha(cyan, 240),
-        _with_alpha(cobalt, 235),
+        _with_alpha(mint, 248),
+        _with_alpha(lavender, 248),
+        _with_alpha(cyan, 244),
+        _with_alpha(cobalt, 240),
     ]
-    scallop_w = 26 * ss
+    scallop_w = 28 * ss
     sc_idx = 0
-    sx = float(x_band_left + 14 * ss)
-    while sx + scallop_w <= x_band_right - 14 * ss:
+    sx = 0.0
+    while sx < W:
         col = cycle[sc_idx % len(cycle)]
-        arc_box = (sx, trim_y - 6.5 * ss, sx + scallop_w, trim_y + 6.5 * ss)
-        sdraw.arc(arc_box, start=190, end=350, fill=col, width=max(2, round(1.8 * ss)))
+        arc_box = (sx, trim_y - 7.5 * ss, sx + scallop_w, trim_y + 7.5 * ss)
+        sdraw.arc(arc_box, start=190, end=350, fill=col, width=w_scallop)
         mid_x = sx + scallop_w / 2.0
-        dr = 2.1 * ss
-        dot_col = _with_alpha(snow, 235) if sc_idx % 2 == 0 else col
-        sdraw.ellipse((mid_x - dr, trim_y - 8.5 * ss - dr, mid_x + dr, trim_y - 8.5 * ss + dr), fill=dot_col)
+        dr = 2.6 * ss
+        dot_col = _with_alpha(snow, 242) if sc_idx % 2 == 0 else col
+        sdraw.ellipse((mid_x - dr, trim_y - 10.0 * ss - dr, mid_x + dr, trim_y - 10.0 * ss + dr), fill=dot_col)
         sx += scallop_w
         sc_idx += 1
 
@@ -551,11 +551,10 @@ def _draw_velvet_footer_scrim_and_scallop_trim(
     return trim_y
 
 
-# --- Editorial Mixed Serif + Italic Title & Playful Date Lockup ---
+# --- Prepress Ink-Bound Editorial Serif + Italic Typography ---
 
 
 def _split_editorial_title(title: str) -> Tuple[str, str]:
-    """Split 'Plaid Holiday Party' into ('Plaid', 'Holiday Party') for mixed bold+italic styling."""
     clean = (title or "").strip()
     if not clean:
         return ("", "")
@@ -576,93 +575,310 @@ def _draw_shadowed_text(
 ) -> None:
     if not text:
         return
-    sh_alpha = min(195, round(fill[3] * 0.78))
-    draw.text((x + shadow_offset, y + shadow_offset), text, font=font, fill=(0, 12, 26, sh_alpha))
+    sh_alpha = min(210, round(fill[3] * 0.82))
+    draw.text((x + shadow_offset, y + shadow_offset), text, font=font, fill=(0, 10, 22, sh_alpha))
     draw.text((x, y), text, font=font, fill=fill)
 
 
-def _measure_mixed_title(
+def _measure_mixed_title_ink(
     draw: ImageDraw.ImageDraw,
     lead: str,
     italic_tail: str,
     bold_font: Any,
     italic_font: Any,
     gap_px: float,
-) -> Tuple[float, float, float, float]:
-    b_box = draw.textbbox((0, 0), lead, font=bold_font) if lead else (0, 0, 0, 0)
-    bw = float(b_box[2] - b_box[0])
-    bh = float(b_box[3] - b_box[1])
-    if not italic_tail:
-        return (bw, bh, bw, 0.0)
-    i_box = draw.textbbox((0, 0), italic_tail, font=italic_font)
-    iw = float(i_box[2] - i_box[0])
-    ih = float(i_box[3] - i_box[1])
-    return (bw + gap_px + iw, max(bh, ih), bw, iw)
+) -> Tuple[float, float, float, float, float]:
+    """Return (total_w, ink_top, ink_bottom, lead_advance_x, lead_left_bearing)."""
+    tops: List[float] = []
+    bottoms: List[float] = []
+    lead_w = 0.0
+    lead_x0 = 0.0
+
+    if lead:
+        bb = draw.textbbox((0, 0), lead, font=bold_font)
+        lead_x0 = float(bb[0])
+        lead_w = float(bb[2] - bb[0])
+        tops.append(float(bb[1]))
+        bottoms.append(float(bb[3]))
+
+    tail_w = 0.0
+    if italic_tail:
+        ib = draw.textbbox((0, 0), italic_tail, font=italic_font)
+        tail_w = float(ib[2] - ib[0])
+        tops.append(float(ib[1]))
+        bottoms.append(float(ib[3]))
+
+    if not tops:
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    total_w = lead_w + (gap_px if (lead and italic_tail) else 0.0) + tail_w
+    return (total_w, min(tops), max(bottoms), lead_w, lead_x0)
 
 
-def _draw_date_or_subtitle(
+def _measure_and_draw_date_or_subtitle(
     draw: ImageDraw.ImageDraw,
-    right_or_center_x: float,
-    y_top: float,
+    anchor_x: float,
+    ink_top_target_y: float,
     subtitle: str,
     font_size: int,
     ss: int,
     mint: Tuple[int, int, int, int],
     lavender: Tuple[int, int, int, int],
     align: str = "right",
-) -> float:
-    """Render '12 . 04 . 2026' with colorful jewel dots or tracked custom subtitle."""
+    measure_only: bool = False,
+) -> Tuple[float, float]:
+    """Measure/render '12 . 04 . 2026' or custom subtitle aligned to exact ink_top_target_y."""
     clean = (subtitle or "").strip()
     if not clean:
-        return 0.0
+        return (0.0, 0.0)
 
     font = _load_editorial_bold_serif(font_size)
     m = _DATE_DOT_RE.match(clean)
     if m:
         tokens = [m.group(1), m.group(2), m.group(3)]
-        sep_w = 24.0 * ss
-        widths = []
-        max_h = 0.0
-        for tok in tokens:
-            tb = draw.textbbox((0, 0), tok, font=font)
-            widths.append(float(tb[2] - tb[0]))
-            max_h = max(max_h, float(tb[3] - tb[1]))
+        sep_w = round(font_size * 0.85)
+        boxes = [draw.textbbox((0, 0), tok, font=font) for tok in tokens]
+        widths = [float(b[2] - b[0]) for b in boxes]
+        ink_top = min(float(b[1]) for b in boxes)
+        ink_bot = max(float(b[3]) for b in boxes)
+        ink_h = ink_bot - ink_top
         total_w = sum(widths) + sep_w * (len(tokens) - 1)
-        start_x = (right_or_center_x - total_w) if align == "right" else (right_or_center_x - total_w / 2.0)
 
-        cx = start_x
-        for idx, tok in enumerate(tokens):
-            _draw_shadowed_text(draw, cx, y_top, tok, font, mint, shadow_offset=2 * ss)
-            cx += widths[idx]
-            if idx < len(tokens) - 1:
-                dot_x = cx + sep_w / 2.0
-                dot_y = y_top + max_h * 0.62
-                dr = 3.2 * ss
-                # Playful lavender diamond separator dot
-                draw.polygon(
-                    [(dot_x, dot_y - dr), (dot_x + dr, dot_y), (dot_x, dot_y + dr), (dot_x - dr, dot_y)],
-                    fill=lavender,
-                )
-                cx += sep_w
-        return max_h
+        if not measure_only:
+            start_x = (anchor_x - total_w) if align == "right" else (anchor_x - total_w / 2.0)
+            draw_y = ink_top_target_y - ink_top
+            cx = start_x
+            for idx, tok in enumerate(tokens):
+                bx0 = float(boxes[idx][0])
+                _draw_shadowed_text(draw, cx - bx0, draw_y, tok, font, mint, shadow_offset=2 * ss)
+                cx += widths[idx]
+                if idx < len(tokens) - 1:
+                    dot_x = cx + sep_w / 2.0
+                    dot_y = ink_top_target_y + ink_h * 0.52
+                    dr = max(4.2 * ss, font_size * 0.14)
+                    draw.polygon(
+                        [(dot_x, dot_y - dr), (dot_x + dr, dot_y), (dot_x, dot_y + dr), (dot_x - dr, dot_y)],
+                        fill=lavender,
+                    )
+                    cx += sep_w
+        return (total_w, ink_h)
 
-    # Generic custom subtitle with tracked characters
-    tracking = 1.6 * ss
-    advs = []
-    max_h = 0.0
-    for ch in clean:
-        cb = draw.textbbox((0, 0), ch, font=font)
-        adv = draw.textlength(ch, font=font) if hasattr(draw, "textlength") else float(cb[2] - cb[0])
-        advs.append(adv)
-        max_h = max(max_h, float(cb[3] - cb[1]))
+    tracking = round(font_size * 0.08, 2)
+    boxes_c = [draw.textbbox((0, 0), ch, font=font) for ch in clean]
+    advs = [
+        (draw.textlength(ch, font=font) if hasattr(draw, "textlength") else float(b[2] - b[0]))
+        for ch, b in zip(clean, boxes_c)
+    ]
+    ink_top = min(float(b[1]) for b in boxes_c)
+    ink_bot = max(float(b[3]) for b in boxes_c)
+    ink_h = ink_bot - ink_top
     total_w = sum(advs) + tracking * max(0, len(clean) - 1)
-    start_x = (right_or_center_x - total_w) if align == "right" else (right_or_center_x - total_w / 2.0)
 
-    cx = start_x
-    for idx, ch in enumerate(clean):
-        _draw_shadowed_text(draw, cx, y_top, ch, font, mint, shadow_offset=2 * ss)
-        cx += advs[idx] + tracking
-    return max_h
+    if not measure_only:
+        start_x = (anchor_x - total_w) if align == "right" else (anchor_x - total_w / 2.0)
+        draw_y = ink_top_target_y - ink_top
+        cx = start_x
+        for idx, ch in enumerate(clean):
+            _draw_shadowed_text(draw, cx, draw_y, ch, font, mint, shadow_offset=2 * ss)
+            cx += advs[idx] + tracking
+    return (total_w, ink_h)
+
+
+def _render_footer_lockup(
+    img: Image.Image,
+    ss: int,
+    W: int,
+    H: int,
+    trim_y: int,
+    pad_x: int,
+    pad_bottom: int,
+    logo_img: Optional[Image.Image],
+    title: str,
+    subtitle: str,
+    target_title_px_1x: int,
+    target_date_px_1x: int,
+    snow: Tuple[int, int, int, int],
+    lavender: Tuple[int, int, int, int],
+    mint: Tuple[int, int, int, int],
+) -> None:
+    """Place logo + mixed serif/italic title + date strictly inside [pad_x..W-pad_x] & >=pad_bottom."""
+    safe_top_y = float(trim_y + 14 * ss)
+    safe_bottom_y = float(H - pad_bottom)
+    corridor_mid_y = (safe_top_y + safe_bottom_y) / 2.0
+    w_div = round(2.6 * ss)  # >= 2.5px @ 300 DPI minimum stroke thickness
+
+    draw = ImageDraw.Draw(img)
+
+    if logo_img is not None:
+        lx = pad_x
+        ly = round(corridor_mid_y - logo_img.height / 2.0)
+        # Strictly clamp inside [trim_y + 8*ss .. H - pad_bottom]
+        ly = min(ly, int(safe_bottom_y) - logo_img.height)
+        ly = max(ly, trim_y + 8 * ss)
+        img.alpha_composite(logo_img, dest=(lx, ly))
+        draw = ImageDraw.Draw(img)
+
+        div_x = lx + logo_img.width + 24 * ss
+        draw.line(
+            [(div_x, corridor_mid_y - 34 * ss), (div_x, corridor_mid_y - 11 * ss)],
+            fill=_with_alpha(lavender, 195),
+            width=w_div,
+        )
+        draw.line(
+            [(div_x, corridor_mid_y + 11 * ss), (div_x, corridor_mid_y + 34 * ss)],
+            fill=_with_alpha(lavender, 195),
+            width=w_div,
+        )
+        _draw_nostalgic_starburst(
+            draw,
+            div_x,
+            corridor_mid_y,
+            r_vert=8.5 * ss,
+            r_horiz=5.6 * ss,
+            r_diag=3.2 * ss,
+            r_waist=1.5 * ss,
+            fill_main=_with_alpha(mint, 245),
+        )
+        avail_w = float((W - pad_x) - (div_x + 24 * ss))
+        anchor_x = float(W - pad_x)
+        align_mode = "right"
+    else:
+        avail_w = float(W - 2 * pad_x)
+        anchor_x = W / 2.0
+        align_mode = "center"
+
+    clean_title = (title or "").strip()
+    clean_sub = (subtitle or "").strip()
+    if (not clean_title and not clean_sub) or avail_w <= 120:
+        return
+
+    lead, tail = _split_editorial_title(clean_title)
+    preferred_title_sz = target_title_px_1x * ss
+    min_title_sz = 22 * ss
+    chosen_sz = min_title_sz
+    fit_single = False
+
+    for sz in range(preferred_title_sz, min_title_sz - 1, -2 * ss):
+        bf = _load_editorial_bold_serif(sz)
+        itf = _load_nostalgic_italic_serif(round(sz * 1.02))
+        tw, _, _, _, _ = _measure_mixed_title_ink(draw, lead, tail, bf, itf, gap_px=sz * 0.26)
+        if tw <= avail_w:
+            chosen_sz = sz
+            fit_single = True
+            break
+
+    date_sz = target_date_px_1x * ss
+    # Ensure custom very long subtitles also never exceed avail_w
+    while date_sz > 18 * ss and clean_sub:
+        sw, _ = _measure_and_draw_date_or_subtitle(
+            draw, anchor_x, 0.0, clean_sub, date_sz, ss, mint, lavender, align=align_mode, measure_only=True
+        )
+        if sw <= avail_w:
+            break
+        date_sz -= 2 * ss
+
+    _, sub_ink_h = _measure_and_draw_date_or_subtitle(
+        draw, anchor_x, 0.0, clean_sub, date_sz, ss, mint, lavender, align=align_mode, measure_only=True
+    )
+
+    if fit_single or not (lead and tail):
+        bf = _load_editorial_bold_serif(chosen_sz)
+        itf = _load_nostalgic_italic_serif(round(chosen_sz * 1.02))
+        gap_px = chosen_sz * 0.26
+        tw, t_ink_top, t_ink_bot, lead_w, lead_x0 = _measure_mixed_title_ink(
+            draw, lead, tail, bf, itf, gap_px=gap_px
+        )
+        t_ink_h = t_ink_bot - t_ink_top
+        line_gap = (12 * ss) if (clean_title and clean_sub) else 0.0
+        total_ink_h = t_ink_h + line_gap + sub_ink_h
+
+        block_top = corridor_mid_y - total_ink_h / 2.0
+        # Clamp strictly so bottom ink never crosses safe_bottom_y (H - pad_bottom)!
+        if block_top + total_ink_h > safe_bottom_y:
+            block_top = safe_bottom_y - total_ink_h
+        if block_top < safe_top_y:
+            block_top = safe_top_y
+
+        if clean_title:
+            start_x = (anchor_x - tw) if align_mode == "right" else (anchor_x - tw / 2.0)
+            draw_y = block_top - t_ink_top
+            if lead:
+                _draw_shadowed_text(draw, start_x - lead_x0, draw_y, lead, bf, snow, shadow_offset=3 * ss)
+            if tail:
+                ib = draw.textbbox((0, 0), tail, font=itf)
+                tx_tail = start_x + (lead_w + gap_px if lead else 0.0) - float(ib[0])
+                _draw_shadowed_text(
+                    draw,
+                    tx_tail,
+                    draw_y,
+                    tail,
+                    itf,
+                    _lerp_rgb(snow, lavender, 0.40, 255),
+                    shadow_offset=3 * ss,
+                )
+
+            if tw + 34 * ss < avail_w:
+                sp_x = (start_x - 18 * ss) if align_mode == "right" else (start_x + tw + 18 * ss)
+                _draw_nostalgic_starburst(
+                    draw,
+                    sp_x,
+                    block_top + t_ink_h * 0.48,
+                    r_vert=9.5 * ss,
+                    r_horiz=6.2 * ss,
+                    r_diag=3.4 * ss,
+                    r_waist=1.4 * ss,
+                    fill_main=_with_alpha(mint, 245),
+                )
+
+        if clean_sub:
+            sub_ink_top_y = block_top + (t_ink_h + line_gap if clean_title else 0.0)
+            _measure_and_draw_date_or_subtitle(
+                draw,
+                anchor_x=anchor_x,
+                ink_top_target_y=sub_ink_top_y,
+                subtitle=clean_sub,
+                font_size=date_sz,
+                ss=ss,
+                mint=mint,
+                lavender=lavender,
+                align=align_mode,
+                measure_only=False,
+            )
+    else:
+        # Two-line stacked fallback for ultra-long custom titles on narrow portrait canvas
+        sz_stack = 26 * ss
+        bf = _load_editorial_bold_serif(sz_stack)
+        itf = _load_nostalgic_italic_serif(sz_stack)
+        bb = draw.textbbox((0, 0), lead, font=bf)
+        ib = draw.textbbox((0, 0), tail, font=itf)
+        bh = float(bb[3] - bb[1])
+        ih = float(ib[3] - ib[1])
+        sub_gap = (8 * ss) if clean_sub else 0.0
+        total_h = bh + 6 * ss + ih + sub_gap + sub_ink_h
+        y0 = max(safe_top_y - 4 * ss, min(safe_bottom_y - total_h, corridor_mid_y - total_h / 2.0))
+
+        bw = float(bb[2] - bb[0])
+        iw = float(ib[2] - ib[0])
+        bx = (anchor_x - bw) if align_mode == "right" else (anchor_x - bw / 2.0)
+        ix = (anchor_x - iw) if align_mode == "right" else (anchor_x - iw / 2.0)
+        _draw_shadowed_text(draw, bx - float(bb[0]), y0 - float(bb[1]), lead, bf, snow, shadow_offset=2 * ss)
+        y1 = y0 + bh + 6 * ss
+        _draw_shadowed_text(
+            draw, ix - float(ib[0]), y1 - float(ib[1]), tail, itf, _lerp_rgb(snow, lavender, 0.40, 255), shadow_offset=2 * ss
+        )
+        if clean_sub:
+            _measure_and_draw_date_or_subtitle(
+                draw,
+                anchor_x=anchor_x,
+                ink_top_target_y=y1 + ih + sub_gap,
+                subtitle=clean_sub,
+                font_size=min(date_sz, 24 * ss),
+                ss=ss,
+                mint=mint,
+                lavender=lavender,
+                align=align_mode,
+                measure_only=False,
+            )
 
 
 def _atomic_save_png(img: Image.Image, dest: Path) -> None:
@@ -695,38 +911,35 @@ def build_landscape_overlay(
     bottom_scrim: bool,
     border_frame: bool,
 ) -> Path:
-    """Render 1800x1200 wide horizontal Anthropologie x Plaid holiday keepsake overlay."""
+    """Render 1800x1200 prepress-grade Anthropologie x Plaid holiday keepsake overlay."""
     width, height = 1800, 1200
     ss = 2
     W, H = width * ss, height * ss
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
 
-    # Official Plaid jewel tones derived from config + palette
     cobalt = (11, 123, 188, 255)
     cyan = accent_rgba
     mint = subtitle_rgba
     lavender = secondary_rgba
     snow = text_rgba
 
-    m_outer = 40 * ss
-    m_inner = 52 * ss
-    pad_x = m_inner + 34 * ss
-    pad_bottom = m_inner + 16 * ss
+    m_outer = 64 * ss
+    m_inner = 78 * ss
+    pad_x = 104 * ss
+    pad_bottom = 62 * ss
+    footer_h = 176 * ss
 
     clean_title = (title or "").strip()
     clean_sub = (subtitle or "").strip()
-    logo_img = trim_and_tint_logo(logo_path, max_w=236 * ss, max_h=82 * ss, tint_color=logo_tint)
+    logo_img = trim_and_tint_logo(logo_path, max_w=276 * ss, max_h=96 * ss, tint_color=logo_tint)
     has_footer = bool(clean_title or clean_sub or logo_img is not None)
 
     trim_y: Optional[int] = None
     if bottom_scrim and has_footer:
-        trim_y = _draw_velvet_footer_scrim_and_scallop_trim(
+        trim_y = _draw_full_bleed_grounded_footer(
             img,
             ss=ss,
-            m_outer=m_outer,
-            m_inner=m_inner,
-            scrim_height=195 * ss,
-            panel_band_height=108 * ss,
+            footer_height_px=footer_h,
             scrim_rgba=scrim_rgba,
             panel_rgba=panel_rgba,
             mint=mint,
@@ -734,119 +947,42 @@ def build_landscape_overlay(
             cyan=cyan,
             cobalt=cobalt,
             snow=snow,
-            has_border=border_frame,
         )
 
     draw = ImageDraw.Draw(img)
     if border_frame:
-        _draw_keepsake_scallop_stitch_border(
+        _draw_portal_arch_border(
             draw, W, H, ss, m_outer, m_inner,
             mint=mint, lavender=lavender, cyan=cyan, cobalt=cobalt, snow=snow,
             footer_top_y=trim_y,
         )
-        # Whimsical corner winter botanical sprigs + starbursts in upper corners
         _draw_corner_botanical_cluster(
-            draw, m_inner, m_inner, +1, +1, scale=1.0 * ss,
+            draw, m_inner, m_inner, +1, +1, scale=1.0 * ss, ss=ss,
             mint=mint, cyan=cyan, cobalt=cobalt, lavender=lavender, snow=snow,
         )
         _draw_corner_botanical_cluster(
-            draw, W - m_inner, m_inner, -1, +1, scale=1.0 * ss,
+            draw, W - m_inner, m_inner, -1, +1, scale=1.0 * ss, ss=ss,
             mint=mint, cyan=cyan, cobalt=cobalt, lavender=lavender, snow=snow,
         )
 
-    # Wide horizontal footer bar inside [pad_x .. W - pad_x]
-    band_bottom = H - pad_bottom
-    band_height = 88 * ss
-    band_center_y = band_bottom - band_height / 2.0
-
-    if logo_img is not None:
-        lx = pad_x
-        ly = round(band_center_y - logo_img.height / 2.0)
-        img.alpha_composite(logo_img, dest=(lx, ly))
-        draw = ImageDraw.Draw(img)
-
-        # Delicate nostalgic starburst divider next to logo
-        div_x = lx + logo_img.width + 26 * ss
-        draw.line(
-            [(div_x, band_center_y - 28 * ss), (div_x, band_center_y - 9 * ss)],
-            fill=_with_alpha(lavender, 165),
-            width=max(1, ss),
-        )
-        draw.line(
-            [(div_x, band_center_y + 9 * ss), (div_x, band_center_y + 28 * ss)],
-            fill=_with_alpha(lavender, 165),
-            width=max(1, ss),
-        )
-        _draw_nostalgic_starburst(
-            draw, div_x, band_center_y,
-            r_vert=7.5 * ss, r_horiz=5.0 * ss, r_diag=3.0 * ss, r_waist=1.3 * ss,
-            fill_main=_with_alpha(mint, 240),
-        )
-
-        avail_right_w = float((W - pad_x) - (div_x + 26 * ss))
-        right_edge = float(W - pad_x)
-        align_mode = "right"
-    else:
-        avail_right_w = float(W - 2 * pad_x - 120 * ss)
-        right_edge = W / 2.0
-        align_mode = "center"
-
-    if (clean_title or clean_sub) and avail_right_w > 160:
-        lead, tail = _split_editorial_title(clean_title)
-        chosen_sz = 36 * ss
-        for sz in range(38 * ss, 18 * ss - 1, -2 * ss):
-            bf = _load_editorial_bold_serif(sz)
-            itf = _load_nostalgic_italic_serif(round(sz * 1.03))
-            tw, th, bw, iw = _measure_mixed_title(draw, lead, tail, bf, itf, gap_px=sz * 0.28)
-            if tw <= avail_right_w:
-                chosen_sz = sz
-                break
-
-        bf = _load_editorial_bold_serif(chosen_sz)
-        itf = _load_nostalgic_italic_serif(round(chosen_sz * 1.03))
-        gap_px = chosen_sz * 0.28
-        tw, th, bw, _ = _measure_mixed_title(draw, lead, tail, bf, itf, gap_px=gap_px)
-
-        sub_sz = 20 * ss
-        sub_h_est = (sub_sz * 1.15) if clean_sub else 0.0
-        total_stack_h = th + ((10 * ss + sub_h_est) if clean_sub else 0.0)
-        y_title = band_center_y - total_stack_h / 2.0 - 3 * ss
-
-        tx = (right_edge - tw) if align_mode == "right" else (right_edge - tw / 2.0)
-        if lead:
-            _draw_shadowed_text(draw, tx, y_title, lead, bf, snow, shadow_offset=3 * ss)
-        if tail:
-            _draw_shadowed_text(
-                draw,
-                tx + (bw + gap_px if lead else 0.0),
-                y_title,
-                tail,
-                itf,
-                _lerp_rgb(snow, lavender, 0.38, 255),
-                shadow_offset=3 * ss,
-            )
-
-        # Tiny playful sparkle perched beside title
-        if tw + 34 * ss < avail_right_w:
-            sp_x = (tx - 16 * ss) if align_mode == "right" else (tx + tw + 16 * ss)
-            _draw_nostalgic_starburst(
-                draw, sp_x, y_title + th * 0.42,
-                r_vert=8.5 * ss, r_horiz=5.5 * ss, r_diag=3.0 * ss, r_waist=1.2 * ss,
-                fill_main=_with_alpha(mint, 240),
-            )
-
-        if clean_sub:
-            _draw_date_or_subtitle(
-                draw,
-                right_or_center_x=right_edge,
-                y_top=y_title + th + 9 * ss,
-                subtitle=clean_sub,
-                font_size=sub_sz,
-                ss=ss,
-                mint=mint,
-                lavender=lavender,
-                align=align_mode,
-            )
+    effective_trim_y = trim_y if trim_y is not None else (H - footer_h)
+    _render_footer_lockup(
+        img=img,
+        ss=ss,
+        W=W,
+        H=H,
+        trim_y=effective_trim_y,
+        pad_x=pad_x,
+        pad_bottom=pad_bottom,
+        logo_img=logo_img,
+        title=clean_title,
+        subtitle=clean_sub,
+        target_title_px_1x=52,   # 52 px @ 300 DPI = 12.5 pt
+        target_date_px_1x=32,    # 32 px @ 300 DPI = 7.7 pt
+        snow=snow,
+        lavender=lavender,
+        mint=mint,
+    )
 
     final_rgba = img.resize((width, height), Image.Resampling.LANCZOS)
     _atomic_save_png(final_rgba, dest_path)
@@ -868,12 +1004,7 @@ def build_portrait_overlay(
     bottom_scrim: bool,
     border_frame: bool,
 ) -> Path:
-    """Render 1200x1800 narrow vertical Anthropologie x Plaid holiday keepsake overlay.
-
-    Keeps the bottom caption footer compact (~9.3% height = ~168 px total) so full/3-quarter
-    portrait outfits, hands, and drinks remain completely unobstructed while Logo-2-BW.png
-    and upright editorial serif/italic typography read crisply at 300 DPI.
-    """
+    """Render 1200x1800 prepress-grade Anthropologie x Plaid portrait holiday keepsake overlay."""
     width, height = 1200, 1800
     ss = 2
     W, H = width * ss, height * ss
@@ -885,26 +1016,23 @@ def build_portrait_overlay(
     lavender = secondary_rgba
     snow = text_rgba
 
-    m_outer = 40 * ss
-    m_inner = 52 * ss
-    pad_x = m_inner + 26 * ss
-    pad_bottom = m_inner + 14 * ss
+    m_outer = 64 * ss
+    m_inner = 78 * ss
+    pad_x = 104 * ss
+    pad_bottom = 62 * ss
+    footer_h = 176 * ss  # 176 / 1800 = 9.78% (< 10% height!)
 
     clean_title = (title or "").strip()
     clean_sub = (subtitle or "").strip()
-    # Compact stacked Logo-2-BW.png (~86x88 px at 1x) on bottom-left inside ~9.5% footer band
-    logo_img = trim_and_tint_logo(logo_path, max_w=136 * ss, max_h=88 * ss, tint_color=logo_tint)
+    logo_img = trim_and_tint_logo(logo_path, max_w=144 * ss, max_h=102 * ss, tint_color=logo_tint)
     has_footer = bool(clean_title or clean_sub or logo_img is not None)
 
     trim_y: Optional[int] = None
     if bottom_scrim and has_footer:
-        trim_y = _draw_velvet_footer_scrim_and_scallop_trim(
+        trim_y = _draw_full_bleed_grounded_footer(
             img,
             ss=ss,
-            m_outer=m_outer,
-            m_inner=m_inner,
-            scrim_height=172 * ss,        # ~9.5% of 1800px height!
-            panel_band_height=106 * ss,
+            footer_height_px=footer_h,
             scrim_rgba=scrim_rgba,
             panel_rgba=panel_rgba,
             mint=mint,
@@ -912,135 +1040,42 @@ def build_portrait_overlay(
             cyan=cyan,
             cobalt=cobalt,
             snow=snow,
-            has_border=border_frame,
         )
 
     draw = ImageDraw.Draw(img)
     if border_frame:
-        _draw_keepsake_scallop_stitch_border(
+        _draw_portal_arch_border(
             draw, W, H, ss, m_outer, m_inner,
             mint=mint, lavender=lavender, cyan=cyan, cobalt=cobalt, snow=snow,
             footer_top_y=trim_y,
         )
-        # Whimsical corner winter botanicals & starbursts in top-left & top-right corners
         _draw_corner_botanical_cluster(
-            draw, m_inner, m_inner, +1, +1, scale=0.92 * ss,
+            draw, m_inner, m_inner, +1, +1, scale=0.92 * ss, ss=ss,
             mint=mint, cyan=cyan, cobalt=cobalt, lavender=lavender, snow=snow,
         )
         _draw_corner_botanical_cluster(
-            draw, W - m_inner, m_inner, -1, +1, scale=0.92 * ss,
+            draw, W - m_inner, m_inner, -1, +1, scale=0.92 * ss, ss=ss,
             mint=mint, cyan=cyan, cobalt=cobalt, lavender=lavender, snow=snow,
         )
 
-    band_bottom = H - pad_bottom
-    band_height = 88 * ss
-    band_center_y = band_bottom - band_height / 2.0
-
-    if logo_img is not None:
-        lx = pad_x
-        ly = round(band_center_y - logo_img.height / 2.0)
-        img.alpha_composite(logo_img, dest=(lx, ly))
-        draw = ImageDraw.Draw(img)
-
-        div_x = lx + logo_img.width + 22 * ss
-        draw.line(
-            [(div_x, band_center_y - 26 * ss), (div_x, band_center_y - 8 * ss)],
-            fill=_with_alpha(lavender, 165),
-            width=max(1, ss),
-        )
-        draw.line(
-            [(div_x, band_center_y + 8 * ss), (div_x, band_center_y + 26 * ss)],
-            fill=_with_alpha(lavender, 165),
-            width=max(1, ss),
-        )
-        _draw_nostalgic_starburst(
-            draw, div_x, band_center_y,
-            r_vert=7.0 * ss, r_horiz=4.8 * ss, r_diag=2.8 * ss, r_waist=1.2 * ss,
-            fill_main=_with_alpha(mint, 240),
-        )
-
-        avail_right_w = float((W - pad_x) - (div_x + 22 * ss))
-        right_edge = float(W - pad_x)
-        align_mode = "right"
-    else:
-        avail_right_w = float(W - 2 * pad_x - 40 * ss)
-        right_edge = W / 2.0
-        align_mode = "center"
-
-    if (clean_title or clean_sub) and avail_right_w > 140:
-        lead, tail = _split_editorial_title(clean_title)
-        chosen_sz = 31 * ss
-        fit_single_line = False
-        for sz in range(33 * ss, 18 * ss - 1, -2 * ss):
-            bf = _load_editorial_bold_serif(sz)
-            itf = _load_nostalgic_italic_serif(round(sz * 1.03))
-            tw, th, bw, iw = _measure_mixed_title(draw, lead, tail, bf, itf, gap_px=sz * 0.26)
-            if tw <= avail_right_w:
-                chosen_sz = sz
-                fit_single_line = True
-                break
-
-        sub_sz = 18 * ss
-        sub_h_est = (sub_sz * 1.15) if clean_sub else 0.0
-
-        if fit_single_line or not (lead and tail):
-            bf = _load_editorial_bold_serif(chosen_sz)
-            itf = _load_nostalgic_italic_serif(round(chosen_sz * 1.03))
-            gap_px = chosen_sz * 0.26
-            tw, th, bw, _ = _measure_mixed_title(draw, lead, tail, bf, itf, gap_px=gap_px)
-            total_h = th + ((9 * ss + sub_h_est) if clean_sub else 0.0)
-            y_title = band_center_y - total_h / 2.0 - 3 * ss
-            tx = (right_edge - tw) if align_mode == "right" else (right_edge - tw / 2.0)
-
-            if lead:
-                _draw_shadowed_text(draw, tx, y_title, lead, bf, snow, shadow_offset=3 * ss)
-            if tail:
-                _draw_shadowed_text(
-                    draw,
-                    tx + (bw + gap_px if lead else 0.0),
-                    y_title,
-                    tail,
-                    itf,
-                    _lerp_rgb(snow, lavender, 0.38, 255),
-                    shadow_offset=3 * ss,
-                )
-            if tw + 28 * ss < avail_right_w:
-                sp_x = (tx - 14 * ss) if align_mode == "right" else (tx + tw + 14 * ss)
-                _draw_nostalgic_starburst(
-                    draw, sp_x, y_title + th * 0.44,
-                    r_vert=7.5 * ss, r_horiz=5.0 * ss, r_diag=2.6 * ss, r_waist=1.1 * ss,
-                    fill_main=_with_alpha(mint, 240),
-                )
-            y_sub = y_title + th + 8 * ss
-        else:
-            # Ultra-long custom title fallback: stack lead above italic tail cleanly
-            sz_stack = 22 * ss
-            bf = _load_editorial_bold_serif(sz_stack)
-            itf = _load_nostalgic_italic_serif(sz_stack)
-            b_box = draw.textbbox((0, 0), lead, font=bf)
-            i_box = draw.textbbox((0, 0), tail, font=itf)
-            bw, bh = float(b_box[2] - b_box[0]), float(b_box[3] - b_box[1])
-            iw, ih = float(i_box[2] - i_box[0]), float(i_box[3] - i_box[1])
-            total_h = bh + 5 * ss + ih + ((6 * ss + sub_h_est) if clean_sub else 0.0)
-            y0 = band_center_y - total_h / 2.0 - 2 * ss
-            bx = (right_edge - bw) if align_mode == "right" else (right_edge - bw / 2.0)
-            ix = (right_edge - iw) if align_mode == "right" else (right_edge - iw / 2.0)
-            _draw_shadowed_text(draw, bx, y0, lead, bf, snow, shadow_offset=2 * ss)
-            _draw_shadowed_text(draw, ix, y0 + bh + 5 * ss, tail, itf, _lerp_rgb(snow, lavender, 0.38, 255), shadow_offset=2 * ss)
-            y_sub = y0 + bh + 5 * ss + ih + 6 * ss
-
-        if clean_sub:
-            _draw_date_or_subtitle(
-                draw,
-                right_or_center_x=right_edge,
-                y_top=y_sub,
-                subtitle=clean_sub,
-                font_size=sub_sz,
-                ss=ss,
-                mint=mint,
-                lavender=lavender,
-                align=align_mode,
-            )
+    effective_trim_y = trim_y if trim_y is not None else (H - footer_h)
+    _render_footer_lockup(
+        img=img,
+        ss=ss,
+        W=W,
+        H=H,
+        trim_y=effective_trim_y,
+        pad_x=pad_x,
+        pad_bottom=pad_bottom,
+        logo_img=logo_img,
+        title=clean_title,
+        subtitle=clean_sub,
+        target_title_px_1x=43,   # 43 px @ 300 DPI = 10.3 pt
+        target_date_px_1x=30,    # 30 px @ 300 DPI = 7.2 pt
+        snow=snow,
+        lavender=lavender,
+        mint=mint,
+    )
 
     final_rgba = img.resize((width, height), Image.Resampling.LANCZOS)
     _atomic_save_png(final_rgba, dest_path)
@@ -1048,12 +1083,12 @@ def build_portrait_overlay(
 
 
 def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Path:
-    """Create a 300-DPI Photoshop/Canva bleed & safe-zone guide PNG."""
+    """Create a 300-DPI Photoshop/Canva bleed & commercial safe-zone guide PNG."""
     is_landscape = width >= height
     trim_x = OVERSPRAY_LONG_PX if is_landscape else OVERSPRAY_SHORT_PX
     trim_y = OVERSPRAY_SHORT_PX if is_landscape else OVERSPRAY_LONG_PX
-    safe_x = round(width * 0.035)
-    safe_y = round(height * 0.035)
+    safe_x = 104
+    safe_y = 62
 
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -1072,12 +1107,12 @@ def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Pa
         draw.rectangle((trim_x, safe_y, safe_x - 1, height - safe_y - 1), fill=amber_fill)
         draw.rectangle((width - safe_x, safe_y, width - trim_x - 1, height - safe_y - 1), fill=amber_fill)
 
-    draw.rectangle((trim_x, trim_y, width - trim_x - 1, height - trim_y - 1), outline=(239, 68, 68, 240), width=2)
+    draw.rectangle((trim_x, trim_y, width - trim_x - 1, height - trim_y - 1), outline=(239, 68, 68, 240), width=3)
     draw.rectangle((safe_x, safe_y, width - safe_x - 1, height - safe_y - 1), outline=(16, 185, 129, 245), width=3)
 
     cx, cy = width // 2, height // 2
-    draw.line([(cx - 35, cy), (cx + 35, cy)], fill=(16, 185, 129, 190), width=2)
-    draw.line([(cx, cy - 35), (cx, cy + 35)], fill=(16, 185, 129, 190), width=2)
+    draw.line([(cx - 35, cy), (cx + 35, cy)], fill=(16, 185, 129, 190), width=3)
+    draw.line([(cx, cy - 35), (cx, cy + 35)], fill=(16, 185, 129, 190), width=3)
 
     orient_label = "LANDSCAPE (6x4 in)" if is_landscape else "PORTRAIT (4x6 in)"
     panel_w = min(width - 2 * safe_x - 32, 780)
@@ -1088,7 +1123,7 @@ def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Pa
         radius=10,
         fill=(15, 23, 42, 215),
         outline=(16, 185, 129, 230),
-        width=2,
+        width=3,
     )
 
     h_font = _load_ui_sans(21)
@@ -1096,8 +1131,8 @@ def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Pa
     lines = [
         (f"SELPHY CP1500 TEMPLATE GUIDE - {orient_label} {width}x{height} @ 300 DPI", (255, 255, 255, 255), h_font),
         (f"RED ZONE ({trim_x}px X / {trim_y}px Y): Cropped by borderless overspray (100x148mm RP-108)", (252, 165, 165, 255), b_font),
-        (f"GREEN BOX ({safe_x}px X / {safe_y}px Y): Safe area for all logos, text & frames", (110, 231, 183, 255), b_font),
-        ("Hide this guide layer and export custom overlay as 300 DPI Transparent RGBA PNG.", (203, 213, 225, 255), b_font),
+        (f"GREEN BOX ({safe_x}px X / {safe_y}px Y): Prepress safe area for all logos & text", (110, 231, 183, 255), b_font),
+        ("Full-bleed footers may extend to canvas bottom (y=H) with bleed_shrink_percent=0.0.", (203, 213, 225, 255), b_font),
     ]
     ly = panel_y + 14
     for txt, col, fnt in lines:
@@ -1162,7 +1197,6 @@ def _resolve_branding(
     if logo_path is not None:
         merged["logo_path"] = str(logo_path)
         if logo_portrait_path is None:
-            # Explicit single logo override applies to both orientations unless portrait also overridden
             merged["logo_portrait_path"] = str(logo_path)
     if logo_portrait_path is not None:
         merged["logo_portrait_path"] = str(logo_portrait_path)
@@ -1335,7 +1369,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--subtitle-color", default=None, help="Hex color for subtitle/date (e.g. #10D1B7).")
     parser.add_argument("--accent-color", default=None, help="Hex primary accent color (e.g. #2097D0).")
     parser.add_argument("--secondary-accent-color", default=None, help="Hex secondary accent color (e.g. #CCCCFF).")
-    parser.add_argument("--no-scrim", action="store_true", help="Disable feathered velvet bottom scrim.")
+    parser.add_argument("--no-scrim", action="store_true", help="Disable full-bleed grounded velvet bottom scrim.")
     parser.add_argument("--no-border", action="store_true", help="Disable scalloped stitch border & corner botanicals.")
     parser.add_argument(
         "--template-guide",

@@ -31,7 +31,7 @@ function exportServiceProvider.startDialog( propertyTable )
     propertyTable.LR_embeddedMetadataOption = "all"
     propertyTable.LR_outputSharpeningOn = false
     propertyTable.LR_size_doConstrain = false
-    if not propertyTable.exportMode then
+    if propertyTable.exportMode ~= "hud_review" and propertyTable.exportMode ~= "digital_only" then
         propertyTable.exportMode = "hud_review"
     end
 end
@@ -54,15 +54,14 @@ function exportServiceProvider.sectionsForTopOfDialog( f, propertyTable )
                     value = bind 'exportMode',
                     width_in_chars = 46,
                     items = {
-                        { title = "Send to Booth HUD (Choose Print + Upload)", value = "hud_review" },
-                        { title = "Digital Gallery Only (0 Prints — Auto-Upload)", value = "digital_only" },
-                        { title = "Roaming / Candid - Clean Gallery Upload (0 Prints, Unframed)", value = "roaming_clean" },
+                        { title = "Send to Booth HUD (Choose Print + Framed Upload)", value = "hud_review" },
+                        { title = "Digital Gallery Only (0 Prints - Framed Upload)", value = "digital_only" },
                     },
                 },
             },
             viewFactory:row {
                 viewFactory:static_text {
-                    title = "Exports 95% sRGB JPEGs directly to localhost:8000/api/ingest-keeper for 4x6 framing (or clean roaming upload) and Zenfolio sync.",
+                    title = "Exports 95% sRGB JPEGs directly to localhost:8000/api/ingest-keeper for 4x6 Plaid framing and Zenfolio sync.",
                     fill_horizontal = 1,
                     height_in_lines = 2,
                 },
@@ -75,17 +74,15 @@ function exportServiceProvider.processRenderedPhotos( functionContext, exportCon
     local exportSession = exportContext.exportSession
     local nPhotos = exportSession:countRenditions()
     local exportMode = (exportContext.propertyTable and exportContext.propertyTable.exportMode) or "hud_review"
-
-    local progressTitle
-    if exportMode == "roaming_clean" then
-        progressTitle = string.format( "Uploading %d roaming candid(s) to Zenfolio...", nPhotos )
-    elseif exportMode == "digital_only" then
-        progressTitle = string.format( "Sending %d digital-only keeper(s) to Zenfolio...", nPhotos )
-    else
-        progressTitle = nPhotos > 1
-            and string.format( "Sending %d keepers to Party Print Booth...", nPhotos )
-            or "Sending keeper to Party Print Booth..."
+    if exportMode ~= "digital_only" then
+        exportMode = "hud_review"
     end
+
+    local progressTitle = exportMode == "digital_only"
+        and string.format( "Sending %d digital-only framed keeper(s) to Zenfolio...", nPhotos )
+        or ( nPhotos > 1
+            and string.format( "Sending %d keepers to Party Print Booth...", nPhotos )
+            or "Sending keeper to Party Print Booth..." )
 
     exportContext:configureProgress {
         title = progressTitle,
@@ -139,9 +136,7 @@ function exportServiceProvider.processRenderedPhotos( functionContext, exportCon
     end
 
     if #failures == 0 and successCount > 0 then
-        if exportMode == "roaming_clean" then
-            LrDialogs.showBezel( string.format( "Queued %d Roaming Candid(s) for Zenfolio", successCount ), 3 )
-        elseif exportMode == "digital_only" then
+        if exportMode == "digital_only" then
             LrDialogs.showBezel( string.format( "Queued %d Digital-Only Keeper(s) for Zenfolio", successCount ), 3 )
         elseif nPhotos == 1 and lastJobNumber then
             LrDialogs.showBezel( string.format( "Sent Job #%04d to Print Booth", lastJobNumber ), 3 )

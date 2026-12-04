@@ -11,6 +11,7 @@ let pollInFlight = false;
 let consecutivePollErrors = 0;
 let chimeEnabled = localStorage.getItem("ppbChimeEnabled") !== "false";
 let burstUploadOthers = localStorage.getItem("ppbBurstUploadOthers") !== "false";
+let standbyShowQr = localStorage.getItem("ppbStandbyShowQr") === "true";
 let queueFilter = localStorage.getItem("ppbQueueFilter") || "all";
 let sharedAudioCtx = null;
 let labelDirtyForJobId = null;
@@ -65,6 +66,10 @@ const queueSummaryEl = document.getElementById("queue-summary");
 const queueListEl = document.getElementById("queue-list");
 
 const roamingOverlay = document.getElementById("roaming-overlay");
+const roamingMain = document.getElementById("roaming-main");
+const roamingQrPanel = document.getElementById("roaming-qr-panel");
+const roamingSubtitleText = document.getElementById("roaming-subtitle-text");
+const btnStandbyQrToggle = document.getElementById("btn-standby-qr-toggle");
 const roamingEventTitle = document.getElementById("roaming-event-title");
 const roamingPrintEta = document.getElementById("roaming-print-eta");
 const roamingIngestStat = document.getElementById("roaming-ingest-stat");
@@ -86,6 +91,7 @@ const lbFooterPending = document.getElementById("lb-footer-pending");
 document.addEventListener("DOMContentLoaded", () => {
     updateChimeButton();
     setupBurstCheckbox();
+    updateStandbyQrUI();
     updateQueueFilterUI();
     setupKeyboardShortcuts();
     setupLabelInput();
@@ -834,10 +840,32 @@ function renderRoamingAndModals(state) {
     }
 }
 
+function toggleStandbyQr() {
+    standbyShowQr = !standbyShowQr;
+    localStorage.setItem("ppbStandbyShowQr", standbyShowQr ? "true" : "false");
+    updateStandbyQrUI();
+}
+
+function updateStandbyQrUI() {
+    if (roamingQrPanel) roamingQrPanel.classList.toggle("hidden", !standbyShowQr);
+    if (roamingMain) roamingMain.classList.toggle("qr-hidden", !standbyShowQr);
+    if (btnStandbyQrToggle) {
+        btnStandbyQrToggle.textContent = standbyShowQr ? "Hide Gallery QR" : "Show Gallery QR";
+    }
+    if (roamingSubtitleText) {
+        roamingSubtitleText.textContent = standbyShowQr
+            ? "Capturing joyful candid moments around the celebration! Scan the keepsake QR code to view and download tonight's full digital gallery right on your phone."
+            : "Be right back! Our photographer is mingling around the celebration capturing candid moments. Photo booth prints & portraits will resume shortly!";
+    }
+    if (standbyShowQr) {
+        const img = document.getElementById("roaming-qr-img");
+        if (img) img.src = `/api/gallery-qr.svg?t=${Date.now()}`;
+    }
+}
+
 function openRoamingOverlay() {
     roamingOverlay.classList.remove("hidden");
-    const img = document.getElementById("roaming-qr-img");
-    if (img) img.src = `/api/gallery-qr.svg?t=${Date.now()}`;
+    updateStandbyQrUI();
     if (latestState) renderRoamingAndModals(latestState);
 }
 

@@ -121,7 +121,7 @@ class IsolatedBoothTestCase(unittest.TestCase):
                 "output_height": 1200,
                 "dpi": 300,
                 "jpeg_quality": 95,
-                "bleed_shrink_percent": 2.5,
+                "bleed_shrink_percent": 0.0,
                 "overlay_path": str(PROJECT_ROOT / "assets" / "overlay.png"),
                 "overlay_portrait_path": str(PROJECT_ROOT / "assets" / "overlay_portrait.png"),
             },
@@ -194,7 +194,8 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         self.assertEqual(ex["overlay_branding"]["subtitle"], "12.04.2026")
         self.assertEqual(ex["overlay_branding"]["logo_path"], "assets/print_assets/Logo-1-BW.png")
         self.assertEqual(ex["overlay_branding"]["logo_portrait_path"], "assets/print_assets/Logo-2-BW.png")
-        self.assertEqual(ex["compositor"]["bleed_shrink_percent"], 2.5)
+        self.assertEqual(ex["zenfolio"]["upload_variant"], "framed")
+        self.assertEqual(ex["compositor"]["bleed_shrink_percent"], 0.0)
         self.assertEqual(ex["printer"]["tray_capacity"], 18)
         self.assertEqual(ex["printer"]["ribbon_capacity"], 54)
         self.assertEqual(ex["printer"]["seconds_per_print"], 41.0)
@@ -214,10 +215,18 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertNotIn("HeadshotMetadata", info_lua)
         self.assertIn("LR_jpeg_quality = 0.95", provider_lua)
-        self.assertIn("roaming_clean", provider_lua)
+        self.assertIn("hud_review", provider_lua)
+        self.assertIn("digital_only", provider_lua)
+        self.assertNotIn("roaming_clean", provider_lua)
         self.assertIn("http://localhost:8000/api/ingest-keeper", provider_lua)
         self.assertIn("LrHttp.postMultipart( apiUrl, mimeChunks, nil, 10 )", provider_lua)
         self.assertIn("LrFileUtils.delete", provider_lua)
+
+        playbook = (PROJECT_ROOT / "LAPTOP_SETUP_GUIDE.md").read_text(encoding="utf-8")
+        self.assertIn("Photo Import/Remote Control", playbook)
+        self.assertIn("Selective Suspend", playbook)
+        self.assertIn("C1", playbook)
+        self.assertIn("C2", playbook)
 
     def test_holiday_overlays_valid_rgba_with_transparent_center_and_bleed_edge(self) -> None:
         for rel, expected_size in (
@@ -227,17 +236,20 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
             path = PROJECT_ROOT / rel
             self.assertTrue(path.is_file(), f"Missing {rel}")
             with Image.open(path) as im:
+                w, h = expected_size
                 self.assertEqual(im.size, expected_size)
                 self.assertEqual(im.mode, "RGBA")
-                # Center pixel must be completely transparent so faces are unobstructed
-                cx, cy = expected_size[0] // 2, expected_size[1] // 2
-                self.assertEqual(im.getpixel((cx, cy))[3], 0)
-                # Outer corner pixel (0, 0) must be transparent for clean inset scaling
+                # Center pixel & top-left/top-right outer bleed corners must be alpha == 0
+                self.assertEqual(im.getpixel((w // 2, h // 2))[3], 0)
                 self.assertEqual(im.getpixel((0, 0))[3], 0)
-                # Overall alpha channel must have visible decorative border pixels
+                self.assertEqual(im.getpixel((w - 1, 0))[3], 0)
+                # Full-bleed grounded bottom footer must span x=0..w-1 at y=h-1 with alpha >= 200
+                self.assertGreaterEqual(im.getpixel((w // 2, h - 1))[3], 200)
+                self.assertGreaterEqual(im.getpixel((0, h - 1))[3], 200)
+                self.assertGreaterEqual(im.getpixel((w - 1, h - 1))[3], 200)
                 alpha_min, alpha_max = im.getchannel("A").getextrema()
                 self.assertEqual(alpha_min, 0)
-                self.assertGreater(alpha_max, 180)
+                self.assertGreater(alpha_max, 200)
 
 
 class TestConfigModule(unittest.TestCase):
@@ -250,7 +262,7 @@ class TestConfigModule(unittest.TestCase):
             self.assertFalse(missing_file.parent.exists())
             self.assertEqual(cfg.tray_capacity, 18)
             self.assertEqual(cfg.ribbon_capacity, 54)
-            self.assertEqual(cfg.bleed_shrink_percent, 2.5)
+            self.assertEqual(cfg.bleed_shrink_percent, 0.0)
             self.assertEqual(cfg.zenfolio_gallery_id, 143105713)
 
     def test_clamping_gallery_id_and_atomic_save(self) -> None:
@@ -357,12 +369,14 @@ class TestCompositorAndBleedMath(IsolatedBoothTestCase):
             self.assertEqual(im_l.mode, "RGBA")
             self.assertEqual(im_l.getpixel((900, 600))[3], 0)
             self.assertEqual(im_l.getpixel((0, 0))[3], 0)
+            self.assertGreaterEqual(im_l.getpixel((900, 1199))[3], 200)
 
         with Image.open(port_p) as im_p:
             self.assertEqual(im_p.size, (1200, 1800))
             self.assertEqual(im_p.mode, "RGBA")
             self.assertEqual(im_p.getpixel((600, 900))[3], 0)
             self.assertEqual(im_p.getpixel((0, 0))[3], 0)
+            self.assertGreaterEqual(im_p.getpixel((600, 1799))[3], 200)
 
         for guide_str, expected_dims in zip(
             result["template_guides"], [(1800, 1200), (1200, 1800)]
@@ -1549,9 +1563,14 @@ class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
 
             hud_html = client.get("/").text
             self.assertIn("roaming-overlay", hud_html)
+            self.assertIn("roaming-qr-panel hidden", hud_html)
+            self.assertIn("btn-standby-qr-toggle", hud_html)
             self.assertIn("qr-modal", hud_html)
             self.assertIn("lightbox-modal", hud_html)
             self.assertIn("battery-warning-pill", hud_html)
+
+            app_js = client.get("/static/js/app.js").text
+            self.assertIn('localStorage.getItem("ppbStandbyShowQr") === "true"', app_js)
 
 
 if __name__ == "__main__":
