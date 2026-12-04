@@ -256,6 +256,27 @@ class ZenfolioClient:
         return f"{safe_stem}.jpg"
 
     @staticmethod
+    def build_sequential_remote_filename(
+        prefix: str, upload_number: int, suffix: str = ""
+    ) -> str:
+        """
+        Build a clean guest-facing sequential remote JPEG filename.
+
+        Sanitizes `prefix` to `[A-Za-z0-9_-]+` (fallback `"Event_Photo"`),
+        zero-pads `max(1, int(upload_number))` to 3 digits (`001`..`999`, 4+
+        digits automatically for `>= 1000`), and passes the result through
+        `sanitize_remote_filename`.
+        """
+        safe_prefix = (
+            re.sub(r"[^A-Za-z0-9_-]+", "_", str(prefix or "").strip()).strip("_-")
+            or "Event_Photo"
+        )
+        seq_str = f"{max(1, int(upload_number)):03d}"
+        return ZenfolioClient.sanitize_remote_filename(
+            f"{safe_prefix}_{seq_str}{suffix}.jpg"
+        )
+
+    @staticmethod
     def build_upload_url(base_upload_url: str, filename: str) -> str:
         """Safely attach or replace ?filename=<urlencoded> on UploadUrl."""
         parts = urlsplit(base_upload_url)

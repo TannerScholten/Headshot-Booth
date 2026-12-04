@@ -105,6 +105,8 @@ def init_db() -> None:
                     label TEXT NOT NULL DEFAULT '',
                     job_mode TEXT NOT NULL DEFAULT 'booth',
                     upload_variant_override TEXT DEFAULT NULL,
+                    rating INTEGER NOT NULL DEFAULT 0,
+                    upload_number INTEGER DEFAULT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -122,6 +124,14 @@ def init_db() -> None:
                 conn.execute(
                     "ALTER TABLE print_jobs ADD COLUMN upload_variant_override TEXT DEFAULT NULL"
                 )
+            if "rating" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE print_jobs ADD COLUMN rating INTEGER NOT NULL DEFAULT 0"
+                )
+            if "upload_number" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE print_jobs ADD COLUMN upload_number INTEGER DEFAULT NULL"
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_print_jobs_print_status_id
@@ -132,6 +142,12 @@ def init_db() -> None:
                 """
                 CREATE INDEX IF NOT EXISTS idx_print_jobs_zenfolio_status_id
                 ON print_jobs (zenfolio_status, id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_print_jobs_upload_number
+                ON print_jobs (upload_number)
                 """
             )
             conn.execute(
@@ -156,6 +172,14 @@ def init_db() -> None:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS upload_sequences (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    last_upload_number INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
 
             now = utc_now_iso()
             conn.execute(
@@ -174,6 +198,9 @@ def init_db() -> None:
             )
             conn.execute(
                 "INSERT OR IGNORE INTO job_sequences (id, last_job_number) VALUES (1, 0)"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO upload_sequences (id, last_upload_number) VALUES (1, 0)"
             )
 
 
@@ -238,6 +265,28 @@ def allocate_next_job_number() -> int:
             return next_num
 
 
+def _allocate_next_upload_number_tx(conn: sqlite3.Connection) -> int:
+    """Atomically allocates the next sequential gallery upload number inside an active BEGIN IMMEDIATE tx."""
+    seq_row = conn.execute(
+        "SELECT last_upload_number FROM upload_sequences WHERE id = 1"
+    ).fetchone()
+    seq_val = int(seq_row["last_upload_number"]) if seq_row else 0
+    max_row = conn.execute(
+        "SELECT COALESCE(MAX(upload_number), 0) AS max_un FROM print_jobs"
+    ).fetchone()
+    max_un = int(max_row["max_un"]) if max_row else 0
+    next_num = max(seq_val, max_un) + 1
+    conn.execute(
+        """
+        INSERT INTO upload_sequences (id, last_upload_number)
+        VALUES (1, ?)
+        ON CONFLICT(id) DO UPDATE SET last_upload_number = excluded.last_upload_number
+        """,
+        (next_num,),
+    )
+    return next_num
+
+
 def create_print_job(
     job_number: int,
     filename: str,
@@ -248,6 +297,7 @@ def create_print_job(
     auto_confirm_digital: bool = False,
     job_mode: str = "booth",
     upload_variant_override: Optional[str] = None,
+    rating: int = 0,
 ) -> Dict[str, Any]:
     """Inserts a newly ingested keeper (awaiting copies or auto-confirmed Digital/Roaming)."""
     now = utc_now_iso()
@@ -257,17 +307,23 @@ def create_print_job(
     clean_variant: Optional[str] = None
     if upload_variant_override is not None and str(upload_variant_override).strip():
         clean_variant = str(upload_variant_override).strip().lower()
+    try:
+        clean_rating = max(0, min(5, int(rating or 0)))
+    except (TypeError, ValueError):
+        clean_rating = 0
     print_status = "completed" if auto_confirm_digital else "pending_copies"
     zenfolio_status = "pending" if auto_confirm_digital else "skipped"
     with get_connection() as conn:
         with _immediate_tx(conn):
+            upload_num = _allocate_next_upload_number_tx(conn) if auto_confirm_digital else None
             cur = conn.execute(
                 """
                 INSERT INTO print_jobs (
                     job_number, filename, original_path, framed_path, orientation,
                     copies_requested, copies_printed, print_status, zenfolio_status,
-                    label, job_mode, upload_variant_override, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)
+                    label, job_mode, upload_variant_override, rating, upload_number,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(job_number),
@@ -280,6 +336,8 @@ def create_print_job(
                     clean_label,
                     clean_mode,
                     clean_variant,
+                    clean_rating,
+                    upload_num,
                     now,
                     now,
                 ),
@@ -368,18 +426,24 @@ def confirm_job(
 
             new_print_status = "completed" if copies_int == 0 else "queued"
             new_label = row["label"] if label is None else label.strip()
+            upload_num = (
+                int(row["upload_number"])
+                if row["upload_number"] is not None
+                else _allocate_next_upload_number_tx(conn)
+            )
             conn.execute(
                 """
                 UPDATE print_jobs
                 SET copies_requested = ?,
                     print_status = ?,
                     zenfolio_status = 'pending',
+                    upload_number = ?,
                     label = ?,
                     error_message = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (copies_int, new_print_status, new_label, now, job_id),
+                (copies_int, new_print_status, upload_num, new_label, now, job_id),
             )
             updated = conn.execute(
                 "SELECT * FROM print_jobs WHERE id = ?", (job_id,)
@@ -412,28 +476,7 @@ def confirm_group_burst(
                     f"Job #{primary_row['job_number']} is '{primary_row['print_status']}' and cannot be confirmed"
                 )
 
-            primary_status = "completed" if copies_int == 0 else "queued"
-            primary_label = primary_row["label"] if clean_label is None else clean_label
-            conn.execute(
-                """
-                UPDATE print_jobs
-                SET copies_requested = ?,
-                    print_status = ?,
-                    zenfolio_status = 'pending',
-                    label = ?,
-                    error_message = NULL,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (copies_int, primary_status, primary_label, now, primary_job_id),
-            )
-            primary_dict = dict(
-                conn.execute(
-                    "SELECT * FROM print_jobs WHERE id = ?", (primary_job_id,)
-                ).fetchone()
-            )
-
-            digital_jobs: List[Dict[str, Any]] = []
+            sibling_rows: List[sqlite3.Row] = []
             seen = {int(primary_job_id)}
             for raw_jid in digital_only_job_ids or []:
                 jid = int(raw_jid)
@@ -443,8 +486,51 @@ def confirm_group_burst(
                 row = conn.execute(
                     "SELECT * FROM print_jobs WHERE id = ?", (jid,)
                 ).fetchone()
-                if row is None or row["print_status"] != "pending_copies":
-                    continue
+                if row is not None and row["print_status"] == "pending_copies":
+                    sibling_rows.append(row)
+
+            # Allocate sequential upload numbers in chronological id ASC order
+            all_targets = sorted([primary_row, *sibling_rows], key=lambda r: int(r["id"]))
+            assigned_upload_nums: Dict[int, int] = {}
+            for target in all_targets:
+                tid = int(target["id"])
+                if target["upload_number"] is not None:
+                    assigned_upload_nums[tid] = int(target["upload_number"])
+                else:
+                    assigned_upload_nums[tid] = _allocate_next_upload_number_tx(conn)
+
+            primary_status = "completed" if copies_int == 0 else "queued"
+            primary_label = primary_row["label"] if clean_label is None else clean_label
+            conn.execute(
+                """
+                UPDATE print_jobs
+                SET copies_requested = ?,
+                    print_status = ?,
+                    zenfolio_status = 'pending',
+                    upload_number = ?,
+                    label = ?,
+                    error_message = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    copies_int,
+                    primary_status,
+                    assigned_upload_nums[int(primary_job_id)],
+                    primary_label,
+                    now,
+                    primary_job_id,
+                ),
+            )
+            primary_dict = dict(
+                conn.execute(
+                    "SELECT * FROM print_jobs WHERE id = ?", (primary_job_id,)
+                ).fetchone()
+            )
+
+            digital_jobs: List[Dict[str, Any]] = []
+            for row in sibling_rows:
+                jid = int(row["id"])
                 existing_label = (row["label"] or "").strip()
                 eff_label = (
                     clean_label
@@ -457,12 +543,13 @@ def confirm_group_burst(
                     SET copies_requested = 0,
                         print_status = 'completed',
                         zenfolio_status = 'pending',
+                        upload_number = ?,
                         label = ?,
                         error_message = NULL,
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (eff_label, now, jid),
+                    (assigned_upload_nums[jid], eff_label, now, jid),
                 )
                 updated_dig = conn.execute(
                     "SELECT * FROM print_jobs WHERE id = ?", (jid,)
@@ -491,6 +578,11 @@ def confirm_all_pending_digital(label: Optional[str] = None) -> List[Dict[str, A
             updated_ids: List[int] = []
             for row in rows:
                 jid = int(row["id"])
+                upload_num = (
+                    int(row["upload_number"])
+                    if row["upload_number"] is not None
+                    else _allocate_next_upload_number_tx(conn)
+                )
                 existing_label = (row["label"] or "").strip()
                 eff_label = (
                     clean_label
@@ -503,12 +595,13 @@ def confirm_all_pending_digital(label: Optional[str] = None) -> List[Dict[str, A
                     SET copies_requested = 0,
                         print_status = 'completed',
                         zenfolio_status = 'pending',
+                        upload_number = ?,
                         label = ?,
                         error_message = NULL,
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (eff_label, now, jid),
+                    (upload_num, eff_label, now, jid),
                 )
                 updated_ids.append(jid)
 
@@ -1153,7 +1246,7 @@ def claim_next_zenfolio_job() -> Optional[Dict[str, Any]]:
                 SELECT * FROM print_jobs
                 WHERE zenfolio_status = 'pending'
                   AND print_status NOT IN ('pending_copies', 'discarded')
-                ORDER BY id ASC
+                ORDER BY COALESCE(upload_number, id) ASC, id ASC
                 LIMIT 1
                 """
             ).fetchone()

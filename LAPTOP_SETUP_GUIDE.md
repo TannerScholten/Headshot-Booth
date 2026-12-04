@@ -14,7 +14,7 @@
    - Open **Windows Settings -> Bluetooth & devices -> Printers & scanners -> Canon SELPHY CP1500 -> Printing preferences**.
    - Set **Paper Size** = **Postcard (4x6" / 100x148 mm)** and **Borderless** = **On**. Click **Apply** and **OK**.
 6. **Pre-Event Terminal Checks**:
-   - Edit `config.json`: enter Zenfolio `username` / `password` and set `"dry_run": false` (`bleed_shrink_percent: 0.0`, `upload_variant: "framed"`).
+   - Edit `config.json`: enter Zenfolio `username` / `password`, verify `public_gallery_url: "https://www.tannereli.com/p143105713"`, `upload_filename_prefix: "Plaid_Holiday_Party"`, `bleed_shrink_percent: 0.0`, `upload_variant: "framed"`, and set `"dry_run": false`.
    - Verify printer metrics report **`[BORDERLESS OK]`**:
      ```bat
      %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe list_printers.py
@@ -26,7 +26,20 @@
 
 ---
 
-## 2. Canon EOS R5 Mark II Camera Settings (`C1` Booth vs `C2` Roaming)
+## 2. Client Custom PNG Overlays — 10-Second Drop-In
+Want to send the client Canva/Figma starter files (`client_proofs/template_kit/` + `client_proofs/CLIENT_OVERLAY_SPECS.md`) or swap in their final PNGs?
+1. Save the client's transparent PNGs directly over:
+   - `assets/overlay.png` (**`1800 x 1200` px**, 300 DPI RGBA, transparent center photo window)
+   - `assets/overlay_portrait.png` (**`1200 x 1800` px**, 300 DPI RGBA, transparent center photo window)
+2. Run the custom overlay validator (checks orientation, aspect ratio, and transparent center window, and generates preview proofs in `client_proofs/` without touching their files):
+   ```bat
+   %LOCALAPPDATA%\PartyPrintBooth\.venv\Scripts\python.exe build_overlays.py --verify-custom
+   ```
+3. *(To regenerate the built-in Plaid keepsake overlays anytime, run `build_overlays.py`.)*
+
+---
+
+## 3. Canon EOS R5 Mark II Camera Settings (`C1` Booth vs `C2` Roaming)
 Configure these shared camera settings first:
 - **Choose USB connection app**: **`Photo Import/Remote Control`**
 - **Auto power off**: **`Disable`** (prevents tether dropouts between groups)
@@ -45,7 +58,7 @@ Save two Custom Shooting Modes so switching between Booth and Roaming is **1 cli
 
 ---
 
-## 3. Lightroom Classic & Tethered Capture Settings
+## 4. Lightroom Classic & Tethered Capture Settings
 1. **Local SSD Tether Folder (CRITICAL)**:
    - In **File -> Tethered Capture -> Start Tethered Capture...**, set the **Destination** folder on your **local `C:\` SSD** (e.g., `C:\Users\tscho\Pictures\Plaid_Holiday_2026_Tether`) — **NEVER** inside `G:\My Drive`!
 2. **Fast Tether Develop Preset**:
@@ -55,30 +68,37 @@ Save two Custom Shooting Modes so switching between Booth and Roaming is **1 cli
    - Create **two** saved Export Presets using **Export To: Party Print Booth** (`JPEG`, **`sRGB`**, Quality **`95`**, **`Resize to Fit` UNCHECKED**):
      - **`1 - Booth HUD (Print + Gallery)`**: Workflow Mode = **`Send to Booth HUD (Choose Print + Framed Upload)`**
      - **`2 - Booth Digital Only (Framed)`**: Workflow Mode = **`Digital Gallery Only (0 Prints - Framed Upload)`**
+   - Run **Preset 1** once via `Ctrl+Shift+E` at the start of the night so **`Ctrl+Alt+Shift+E`** (Export with Previous) is locked in for instant 1-keystroke exports all night!
 
 ---
 
-## 4. Operating the Booth & Shortcuts
-1. Double-click **`run_booth.bat`** (auto-restarts on unexpected crash; if interrupted mid-print, crash-recovery auto-pauses the queue so you can check the SELPHY tray before clicking **Resume Queue**).
+## 5. Operating the Booth: Star-Pick + `Ctrl+Alt+Shift+E` & Shortcuts
+1. Double-click **`run_booth.bat`** (auto-restarts on unexpected crash; if interrupted mid-print, crash-recovery auto-pauses the queue so you can verify the SELPHY tray before clicking **Resume Queue**).
 2. Press **`⛶`** (or `F11`) for fullscreen HUD.
-3. **HUD Shortcuts** *(automatically disabled while typing in the Group Label box)*:
+3. **Fastest Group Burst Workflow (Star-Pick + `Ctrl+Alt+Shift+E`)**:
+   - As you shoot 2–5 frames of a group, tap **`1`** (1 star ★) in Lightroom on the **winning print pose** (and keep extra keeper poses unstarred or flagged as desired).
+   - Select the keepers for that group and press **`Ctrl+Alt+Shift+E`**.
+   - The Lightroom plugin sends all selected keepers + their star ratings straight to `127.0.0.1:8000/api/ingest-keeper`.
+   - On the HUD, the **★ starred pose is automatically pre-selected** in **Latest Keeper** (gold `★` badge on the filmstrip)! Just press **`1`–`6`** (e.g. `2` for 2 prints) — the ★ pose prints while the other burst keepers automatically queue to Zenfolio as `Plaid_Holiday_Party_001.jpg`, `002.jpg`, ...!
+4. **HUD Shortcuts** *(automatically disabled while typing in the Group Label box)*:
    - **`1`–`6`**: Print `1`–`6` copies of the selected keeper (auto-uploads other waiting burst poses as Digital Only when checked)
    - **`0`**: Digital Only (`0` prints, framed upload to Zenfolio)
    - **`A`**: Confirm All waiting poses as Digital Only
    - **`X` / `Delete`**: Skip / Discard current waiting keeper
    - **`ArrowLeft` / `ArrowRight`**: Cycle waiting burst poses
    - **`Space`**: Open / close fullscreen **Guest Pose-Picker Lightbox**
-   - **`R`**: Open fullscreen **Roaming Standby Sign** (`Esc` exits; QR code stays hidden by default until client approves gallery, or click **Show Gallery QR**)
-4. **Media Alerts**: When **RELOAD PAPER TRAY** (`18`) or **SWAP INK RIBBON** (`54`) flashes, wait for any active card to finish ejecting, swap the RP-108 tray/ribbon, and click the 1-click reload/swap button to auto-resume.
-5. **Wi-Fi Drops**: Keep shooting and printing—Zenfolio shows **"Saved locally — auto-syncs when online"** and drains the queue automatically when Wi-Fi returns.
+   - **`Q`**: Open / close **Guest Gallery QR Modal** (`https://www.tannereli.com/p143105713`)
+   - **`R`**: Open fullscreen **Roaming Standby Sign** (live Guest Gallery QR **ON by default** + SELPHY countdown; `Esc` exits, or click **Hide Gallery QR**)
+5. **Media Alerts**: When **RELOAD PAPER TRAY** (`18`) or **SWAP INK RIBBON** (`54`) flashes, wait for any active card to finish ejecting, swap the RP-108 tray/ribbon, and click the 1-click reload/swap button to auto-resume.
+6. **Wi-Fi Drops**: Keep shooting and printing—Zenfolio shows **"Saved locally — auto-syncs when online"** and drains the queue automatically when Wi-Fi returns.
 
 ---
 
-## 5. Step-by-Step Booth <-> Roaming Flow
+## 6. Step-by-Step Booth <-> Roaming Flow
 
 ### Leaving the Booth to Roam
 1. Confirm/print the last booth group on the HUD so nothing is left waiting.
-2. Press **`R`** on the HUD to put up the **Roaming Standby Sign** (keeps guests informed; QR remains hidden by default).
+2. Press **`R`** on the HUD to put up the **Roaming Standby Sign** with the live Guest Gallery QR code (`https://www.tannereli.com/p143105713`).
 3. Turn the Canon EOS R5 Mark II **OFF**.
 4. Unplug the **USB-C tether cable** from the camera.
 5. Turn the mode dial from **`C1`** to **`C2`** (Floor Roaming) and turn on-camera bounce flash on.

@@ -206,6 +206,9 @@ class ZenfolioWorker:
                 "gallery_url": gallery_url,
                 "public_gallery_url": public_gallery_url,
                 "upload_variant": config.zenfolio_upload_variant,
+                "upload_filename_prefix": getattr(
+                    config, "zenfolio_upload_filename_prefix", "Plaid_Holiday_Party"
+                ),
                 "current_job_id": self._current_job_id,
                 "counts": counts,
                 "last_error": self._last_error,
@@ -284,7 +287,10 @@ class ZenfolioWorker:
     def _process_job(self, job: Dict[str, Any]) -> None:
         job_id = int(job["id"])
         job_number = job.get("job_number", job_id)
-        base_filename = str(job.get("filename") or f"job_{job_number:04d}.jpg")
+        seq_num = int(job.get("upload_number") or job.get("job_number") or job_id)
+        prefix = getattr(
+            config, "zenfolio_upload_filename_prefix", "Plaid_Holiday_Party"
+        )
         job_mode = str(job.get("job_mode") or "booth").strip().lower()
         effective_variant = (
             job.get("upload_variant_override")
@@ -303,16 +309,15 @@ class ZenfolioWorker:
             original_id: Optional[int] = job.get("zenfolio_original_photo_id")
 
             if effective_variant == "framed":
-                remote_name = ZenfolioClient.sanitize_remote_filename(
-                    base_filename, suffix="_framed"
+                remote_name = ZenfolioClient.build_sequential_remote_filename(
+                    prefix, seq_num, suffix=""
                 )
                 framed_id = self.client.upload_photo(job["framed_path"], filename=remote_name)
                 db.mark_zenfolio_uploaded(job_id, photo_id=framed_id)
 
             elif effective_variant == "original":
-                suffix = "" if job_mode == "roaming" else "_original"
-                remote_name = ZenfolioClient.sanitize_remote_filename(
-                    base_filename, suffix=suffix
+                remote_name = ZenfolioClient.build_sequential_remote_filename(
+                    prefix, seq_num, suffix=""
                 )
                 original_id = self.client.upload_photo(
                     job["original_path"], filename=remote_name
@@ -323,8 +328,8 @@ class ZenfolioWorker:
 
             else:  # effective_variant == "both"
                 if not framed_id:
-                    framed_name = ZenfolioClient.sanitize_remote_filename(
-                        base_filename, suffix="_framed"
+                    framed_name = ZenfolioClient.build_sequential_remote_filename(
+                        prefix, seq_num, suffix=""
                     )
                     framed_id = self.client.upload_photo(
                         job["framed_path"], filename=framed_name
@@ -332,8 +337,8 @@ class ZenfolioWorker:
                     db.save_zenfolio_partial_id(job_id, framed_photo_id=framed_id)
 
                 if not original_id:
-                    orig_name = ZenfolioClient.sanitize_remote_filename(
-                        base_filename, suffix="_original"
+                    orig_name = ZenfolioClient.build_sequential_remote_filename(
+                        prefix, seq_num, suffix="_original"
                     )
                     original_id = self.client.upload_photo(
                         job["original_path"], filename=orig_name
@@ -360,8 +365,9 @@ class ZenfolioWorker:
                         self._resolved_page_url = cached.page_url
 
             logger.info(
-                "Uploaded job #%s (%s/%s) to Zenfolio (framed_id=%s, original_id=%s)",
+                "Uploaded job #%s (seq #%03d, %s/%s) to Zenfolio (framed_id=%s, original_id=%s)",
                 job_number,
+                seq_num,
                 job_mode,
                 effective_variant,
                 framed_id,

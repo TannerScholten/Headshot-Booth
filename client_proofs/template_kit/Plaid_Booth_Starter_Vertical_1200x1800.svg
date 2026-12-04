@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1800" viewBox="0 0 1200 1800">
+  <defs>
+    <linearGradient id="plaidFooterGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#02294B" stop-opacity="0.93" />
+      <stop offset="100%" stop-color="#00172E" stop-opacity="0.97" />
+    </linearGradient>
+  </defs>
+
+  <!-- LAYER 1: EDITABLE BRAND FRAME (Customize freely; keep center photo area empty/transparent!) -->
+  <g id="Sample_Brand_Frame_Editable">
+    <!-- 3-sided decorative inner border meeting the grounded footer -->
+    <path d="M 64 1624 L 64 80 Q 64 64 80 64 L 1120 64 Q 1136 64 1136 80 L 1136 1624"
+          fill="none" stroke="#CCCCFF" stroke-width="3" stroke-opacity="0.88" />
+    <path d="M 78 1624 L 78 90 Q 78 78 90 78 L 1110 78 Q 1122 78 1122 90 L 1122 1624"
+          fill="none" stroke="#2097D0" stroke-width="2.5" stroke-opacity="0.72" />
+
+    <!-- Grounded full-bleed bottom footer (extends to y=1800 so no raw sliver appears) -->
+    <rect x="0" y="1624" width="1200" height="176" fill="url(#plaidFooterGrad)" />
+    <line x1="0" y1="1624" x2="1200" y2="1624" stroke="#CCCCFF" stroke-width="3" />
+    <line x1="0" y1="1629" x2="1200" y2="1629" stroke="#10D1B7" stroke-width="2.5" stroke-opacity="0.75" />
+
+    <!-- Replaceable left logo placeholder (swap with white Plaid logo SVG/PNG inside green safe box) -->
+    <g id="Brand_Logo_Area">
+      <rect x="104" y="1668" width="196" height="68" rx="8" fill="none" stroke="#CCCCFF" stroke-width="2" stroke-dasharray="6,5" stroke-opacity="0.65" />
+      <text x="202" y="1710" fill="#FFFFFF" font-family="Georgia, 'Palatino Linotype', serif" font-size="26" font-weight="bold" text-anchor="middle" letter-spacing="3">PLAID</text>
+    </g>
+
+    <!-- Editable event title & date (kept strictly inside safe margins) -->
+    <text x="1096" y="1694" fill="#FFFFFF" font-family="'Palatino Linotype', Georgia, serif" font-size="42" font-weight="bold" text-anchor="end">Plaid Holiday Party</text>
+    <text x="1096" y="1730" fill="#10D1B7" font-family="'Palatino Linotype', Georgia, serif" font-size="28" font-weight="bold" text-anchor="end" letter-spacing="2">12.04.2026</text>
+  </g>
+
+  <!-- LAYER 2: SAFE-ZONE GUIDES (HIDE OR DELETE THIS ENTIRE GROUP BEFORE EXPORTING PNG!) -->
+  <g id="DELETE_BEFORE_EXPORT_SafeZone_Guides">
+    <!-- Red borderless overspray trim zone (26px X / 48px Y) -->
+    <rect x="0" y="0" width="1200" height="48" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="0" y="1752" width="1200" height="48" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="0" y="48" width="26" height="1704" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="1174" y="48" width="26" height="1704" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="26" y="48" width="1148" height="1704" fill="none" stroke="#EF4444" stroke-width="2.5" />
+
+    <!-- Green commercial safe zone (96px X / 84px Y) -->
+    <rect x="96" y="84" width="1008" height="1632" fill="none" stroke="#10B981" stroke-width="3" stroke-dasharray="14,8" />
+
+    <!-- Center reminder callout -->
+    <rect x="220" y="702" width="760" height="156" rx="12" fill="#0F172A" fill-opacity="0.86" stroke="#10B981" stroke-width="2.5" />
+    <text x="600" y="740" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="bold" text-anchor="middle">STARTER TEMPLATE - VERTICAL 4x6 in (1200x1800)</text>
+    <text x="600" y="772" fill="#FCA5A5" font-family="Segoe UI, Arial, sans-serif" font-size="16" text-anchor="middle">RED OUTER RIM (26px X / 48px Y) = Trimmed off by Canon SELPHY borderless overspray</text>
+    <text x="600" y="800" fill="#6EE7B7" font-family="Segoe UI, Arial, sans-serif" font-size="16" text-anchor="middle">GREEN DASHED BOX (96px X / 84px Y) = Keep ALL logos &amp; text inside this box</text>
+    <text x="600" y="832" fill="#FDE68A" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="bold" text-anchor="middle">KEEP CENTER TRANSPARENT &amp; DELETE THIS GUIDE GROUP BEFORE PNG EXPORT!</text>
+  </g>
+</svg>

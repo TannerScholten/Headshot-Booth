@@ -188,8 +188,9 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         ex = json.loads((PROJECT_ROOT / "config.example.json").read_text(encoding="utf-8"))
         self.assertEqual(ex["event_name"], "Plaid Holiday Party 12.04.2026")
         self.assertEqual(ex["zenfolio"]["gallery_url"], "https://www.zenfolio.com/telis/e/p143105713")
+        self.assertEqual(ex["zenfolio"]["public_gallery_url"], "https://www.tannereli.com/p143105713")
+        self.assertEqual(ex["zenfolio"]["upload_filename_prefix"], "Plaid_Holiday_Party")
         self.assertEqual(ex["zenfolio"]["gallery_id"], 143105713)
-        self.assertIn("public_gallery_url", ex["zenfolio"])
         self.assertEqual(ex["overlay_branding"]["title"], "Plaid Holiday Party")
         self.assertEqual(ex["overlay_branding"]["subtitle"], "12.04.2026")
         self.assertEqual(ex["overlay_branding"]["logo_path"], "assets/print_assets/Logo-1-BW.png")
@@ -218,7 +219,9 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         self.assertIn("hud_review", provider_lua)
         self.assertIn("digital_only", provider_lua)
         self.assertNotIn("roaming_clean", provider_lua)
-        self.assertIn("http://localhost:8000/api/ingest-keeper", provider_lua)
+        self.assertIn("http://127.0.0.1:8000/api/ingest-keeper", provider_lua)
+        self.assertIn('getRawMetadata( "rating" )', provider_lua.replace("('rating')", '( "rating" )').replace('("rating")', '( "rating" )'))
+        self.assertIn('name = "rating"', provider_lua)
         self.assertIn("LrHttp.postMultipart( apiUrl, mimeChunks, nil, 10 )", provider_lua)
         self.assertIn("LrFileUtils.delete", provider_lua)
 
@@ -793,9 +796,9 @@ class TestZenfolioClientAndWorker(IsolatedBoothTestCase):
             self.assertEqual(
                 uploaded_filenames,
                 [
-                    "0001_duo_framed.jpg",
-                    "0001_duo_original.jpg",
-                    "0001_duo_original.jpg",
+                    "Plaid_Holiday_Party_001.jpg",
+                    "Plaid_Holiday_Party_001_original.jpg",
+                    "Plaid_Holiday_Party_001_original.jpg",
                 ],
             )
         finally:
@@ -1300,13 +1303,12 @@ class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
                     break
                 time.sleep(0.04)
 
-            # Roaming job uploads untouched original WITHOUT _framed/_original suffix;
-            # Booth job uploads composited 4x6 framed image WITH _framed suffix!
+            # Both roaming (original_path) and booth (framed_path) use clean sequential filenames!
             self.assertEqual(
                 uploaded_calls,
                 [
-                    (res.original_path, "0001_R5II_8842.jpg"),
-                    (booth_comp.framed_path, "0002_BOOTH_001_framed.jpg"),
+                    (res.original_path, "Plaid_Holiday_Party_001.jpg"),
+                    (booth_comp.framed_path, "Plaid_Holiday_Party_002.jpg"),
                 ],
             )
         finally:
@@ -1470,7 +1472,7 @@ class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
             worker.stop(timeout=2.0)
 
     def test_qr_svg_iso18004_roundtrip_decode_and_api_endpoints(self) -> None:
-        target_url = "https://www.zenfolio.com/telis/p143105713"
+        target_url = "https://www.tannereli.com/p143105713"
         matrix = build_qr_matrix(target_url)
         size = len(matrix)
         version = (size - 17) // 4
@@ -1563,14 +1565,256 @@ class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
 
             hud_html = client.get("/").text
             self.assertIn("roaming-overlay", hud_html)
-            self.assertIn("roaming-qr-panel hidden", hud_html)
+            self.assertIn('class="roaming-main" id="roaming-main"', hud_html)
+            self.assertIn('class="roaming-qr-panel" id="roaming-qr-panel"', hud_html)
+            self.assertNotIn("roaming-qr-panel hidden", hud_html)
+            self.assertNotIn("qr-hidden", hud_html)
             self.assertIn("btn-standby-qr-toggle", hud_html)
+            self.assertIn("📱 QR (Q)", hud_html)
             self.assertIn("qr-modal", hud_html)
             self.assertIn("lightbox-modal", hud_html)
             self.assertIn("battery-warning-pill", hud_html)
 
             app_js = client.get("/static/js/app.js").text
-            self.assertIn('localStorage.getItem("ppbStandbyShowQr") === "true"', app_js)
+            self.assertIn('localStorage.getItem("ppbStandbyQrEnabled") !== "false"', app_js)
+            self.assertIn("lastAutoPickedMaxPendingId", app_js)
+            self.assertIn("filmstrip-star", app_js)
+
+
+class TestSprint41SequentialUploadsRatingsAndClientKit(IsolatedBoothTestCase):
+    """Verify gapless sequential upload_number, rating 0..5, custom overlay guardrails & client kit."""
+
+    def test_gapless_sequential_upload_numbers_across_discard_single_burst_and_all_digital(
+        self,
+    ) -> None:
+        raw = _make_jpeg_bytes(1800, 1200)
+
+        def _make_pending(jn: int) -> dict:
+            comp = compositor.process_keeper_bytes(raw, f"IMG_{jn:04d}.JPG", job_number=jn)
+            return db.create_print_job(
+                jn, comp.filename, comp.original_path, comp.framed_path, "landscape"
+            )
+
+        # 1. Job #1 discarded -> upload_number MUST stay None (zero gap!)
+        j1 = _make_pending(1)
+        d1 = db.discard_job(j1["id"])
+        self.assertIsNone(d1["upload_number"])
+
+        # 2. Job #2 confirmed single -> gets upload_number == 1 (Plaid_Holiday_Party_001.jpg)
+        j2 = _make_pending(2)
+        c2 = db.confirm_job(j2["id"], copies=1, label="Solo Guest")
+        self.assertEqual(c2["upload_number"], 1)
+
+        # 3. 3-shot burst (Jobs #3, #4, #5) where MIDDLE job (#4) is chosen as primary_job_id!
+        j3 = _make_pending(3)
+        j4 = _make_pending(4)
+        j5 = _make_pending(5)
+        burst_res = db.confirm_group_burst(
+            primary_job_id=j4["id"],
+            copies=2,
+            digital_only_job_ids=[j5["id"], j3["id"]],
+            label="Trio Group",
+        )
+        # Must assign contiguous chronological upload_numbers sorted by id ASC: #3->2, #4->3, #5->4!
+        self.assertEqual(db.get_job(j3["id"])["upload_number"], 2)
+        self.assertEqual(burst_res["primary_job"]["upload_number"], 3)
+        self.assertEqual(db.get_job(j4["id"])["upload_number"], 3)
+        self.assertEqual(db.get_job(j5["id"])["upload_number"], 4)
+
+        # 4. Job #6 discarded -> still zero gap before confirm_all_pending_digital
+        j6 = _make_pending(6)
+        self.assertIsNone(db.discard_job(j6["id"])["upload_number"])
+
+        # 5. Jobs #7 & #8 confirmed via confirm_all_pending_digital -> get 5 & 6 in id ASC order!
+        j7 = _make_pending(7)
+        j8 = _make_pending(8)
+        all_dig = db.confirm_all_pending_digital(label="Candid Duo")
+        self.assertEqual([r["upload_number"] for r in all_dig], [5, 6])
+        self.assertEqual(db.get_job(j7["id"])["upload_number"], 5)
+        self.assertEqual(db.get_job(j8["id"])["upload_number"], 6)
+
+        # 6. Verify ZenfolioWorker claims & uploads strictly as Plaid_Holiday_Party_001..006.jpg!
+        global_config.data["zenfolio"]["username"] = "telis"
+        global_config.data["zenfolio"]["password"] = "secret"
+        global_config.data["zenfolio"]["upload_variant"] = "framed"
+
+        remote_names: list[str] = []
+        mock_client = MagicMock(spec=ZenfolioClient)
+        mock_client.is_configured.return_value = True
+        mock_client.cached_target = None
+
+        def _capture_upload(file_path, filename=None, upload_url=None):
+            remote_names.append(str(filename))
+            return 700000 + len(remote_names)
+
+        mock_client.upload_photo.side_effect = _capture_upload
+
+        worker = ZenfolioWorker(client=mock_client)
+        worker.IDLE_POLL_SECONDS = 0.05
+        worker.start()
+        try:
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                if len(remote_names) >= 6:
+                    break
+                time.sleep(0.04)
+
+            self.assertEqual(
+                remote_names,
+                [f"Plaid_Holiday_Party_{n:03d}.jpg" for n in range(1, 7)],
+            )
+            self.assertEqual(
+                worker.get_status()["upload_filename_prefix"], "Plaid_Holiday_Party"
+            )
+        finally:
+            worker.stop(timeout=2.0)
+
+    def test_ingest_keeper_rating_parameter_clamping_and_state(self) -> None:
+        sample_bytes, _, _ = mock_shoot.build_sample_jpeg(1, portrait=False)
+        with TestClient(app_module.app) as client:
+            # Default (omitted rating) -> 0
+            r_def = client.post(
+                "/api/ingest-keeper",
+                files={"file": ("R_DEF.JPG", sample_bytes, "image/jpeg")},
+            ).json()
+            self.assertEqual(r_def["job"]["rating"], 0)
+
+            # Star-picked keeper in Lightroom (rating=1 and rating=5)
+            r_pick = client.post(
+                "/api/ingest-keeper",
+                files={"file": ("R_PICK.JPG", sample_bytes, "image/jpeg")},
+                data={"rating": "1"},
+            ).json()
+            self.assertEqual(r_pick["job"]["rating"], 1)
+
+            # Out-of-range rating=9 -> clamped to 5; rating=-3 -> clamped to 0
+            r_high = client.post(
+                "/api/ingest-keeper",
+                files={"file": ("R_HIGH.JPG", sample_bytes, "image/jpeg")},
+                data={"rating": "9"},
+            ).json()
+            self.assertEqual(r_high["job"]["rating"], 5)
+            self.assertEqual(db.get_job(r_high["job_id"])["rating"], 5)
+
+            r_low = client.post(
+                "/api/ingest-keeper",
+                files={"file": ("R_LOW.JPG", sample_bytes, "image/jpeg")},
+                data={"rating": "-3"},
+            ).json()
+            self.assertEqual(r_low["job"]["rating"], 0)
+
+            state = client.get("/api/state").json()
+            ratings_by_id = {j["id"]: j["rating"] for j in state["pending_copies_jobs"]}
+            self.assertEqual(
+                ratings_by_id,
+                {
+                    r_def["job_id"]: 0,
+                    r_pick["job_id"]: 1,
+                    r_high["job_id"]: 5,
+                    r_low["job_id"]: 0,
+                },
+            )
+
+    def test_custom_client_overlay_guardrails_and_template_kit(self) -> None:
+        raw_land = _make_jpeg_bytes(2400, 1600, color=(40, 180, 120))
+
+        # 1. 100% opaque center Canva PNG (forgot "Transparent background") -> skipped & warned!
+        opaque_png = self.tmp_path / "opaque_canva.png"
+        Image.new("RGBA", (1800, 1200), (255, 255, 255, 255)).save(opaque_png, format="PNG")
+        global_config.data["compositor"]["overlay_path"] = str(opaque_png)
+
+        st_opaque = compositor.get_overlay_status(global_config)
+        self.assertFalse(st_opaque["landscape"]["transparent_window_ok"])
+        self.assertTrue(any("opaque center" in w.lower() for w in st_opaque["warnings"]))
+
+        res_opaque = compositor.process_keeper_bytes(raw_land, "guest_opaque.jpg", job_number=1)
+        self.assertFalse(res_opaque.overlay_applied)
+
+        # 2. Aspect-ratio mismatch (4:3 1600x1200 instead of 3:2 1800x1200) -> warned in status!
+        aspect_png = self.tmp_path / "aspect_4x3.png"
+        ov_4x3 = Image.new("RGBA", (1600, 1200), (0, 0, 0, 0))
+        ImageDraw.Draw(ov_4x3).rectangle((0, 1050, 1599, 1199), fill=(2, 41, 75, 240))
+        ov_4x3.save(aspect_png, format="PNG")
+        global_config.data["compositor"]["overlay_path"] = str(aspect_png)
+
+        st_aspect = compositor.get_overlay_status(global_config)
+        self.assertTrue(st_aspect["landscape"]["orientation_ok"])
+        self.assertTrue(st_aspect["landscape"]["transparent_window_ok"])
+        self.assertFalse(st_aspect["landscape"]["aspect_ok"])
+        self.assertTrue(any("aspect ratio" in w.lower() for w in st_aspect["warnings"]))
+
+        # 3. Valid 1800x1200 RGBA PNG with transparent center -> composited cleanly with 0 warnings!
+        valid_png = self.tmp_path / "valid_client.png"
+        ov_valid = Image.new("RGBA", (1800, 1200), (0, 0, 0, 0))
+        ImageDraw.Draw(ov_valid).rectangle((0, 1024, 1799, 1199), fill=(2, 41, 75, 245))
+        ov_valid.save(valid_png, format="PNG")
+        global_config.data["compositor"]["overlay_path"] = str(valid_png)
+
+        st_valid = compositor.get_overlay_status(global_config)
+        self.assertTrue(st_valid["landscape"]["orientation_ok"])
+        self.assertTrue(st_valid["landscape"]["transparent_window_ok"])
+        self.assertTrue(st_valid["landscape"]["aspect_ok"])
+        self.assertEqual(st_valid["warnings"], [])
+
+        res_valid = compositor.process_keeper_bytes(raw_land, "guest_valid.jpg", job_number=2)
+        self.assertTrue(res_valid.overlay_applied)
+
+        # 4. Verify build_overlays --client-kit & --verify-custom (passing AND failing on opaque)
+        kit_out = self.tmp_path / "kit_test"
+        kit_res = build_overlays.generate_client_template_kit(kit_dir=kit_out / "template_kit")
+        self.assertTrue((kit_out / "CLIENT_OVERLAY_SPECS.md").is_file())
+        for svg_key in ("horizontal_svg", "vertical_svg", "horizontal_guide_png", "vertical_guide_png"):
+            self.assertIn(svg_key, str(kit_res) if not isinstance(kit_res, dict) else kit_res or {})
+        self.assertTrue((kit_out / "template_kit" / "Plaid_Booth_Starter_Horizontal_1800x1200.svg").is_file())
+        self.assertTrue((kit_out / "template_kit" / "Plaid_Booth_Starter_Vertical_1200x1800.svg").is_file())
+        self.assertTrue((kit_out / "template_kit" / "SafeZone_Guide_Horizontal_1800x1200.png").is_file())
+        self.assertTrue((kit_out / "template_kit" / "SafeZone_Guide_Vertical_1200x1800.png").is_file())
+
+        # Valid config -> --verify-custom exits 0 and writes proof JPEGs
+        valid_cfg_path = self.tmp_path / "valid_verify_cfg.json"
+        global_config.save()
+        valid_cfg_path.write_text(self.cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+        proof_dir = self.tmp_path / "proofs_out"
+        proc_ok = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "build_overlays.py"),
+                "--verify-custom",
+                "--config",
+                str(self.cfg_path),
+                "--out-dir",
+                str(proof_dir),
+            ],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        self.assertTrue((proof_dir / "Custom_Overlay_Proof_Horizontal_6x4.jpg").is_file())
+        self.assertTrue((proof_dir / "Custom_Overlay_Proof_Vertical_4x6.jpg").is_file())
+
+        # Opaque Canva PNG config -> --verify-custom MUST exit non-zero (rc=1)!
+        global_config.data["compositor"]["overlay_path"] = str(opaque_png)
+        global_config.save()
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "build_overlays.py"),
+                "--verify-custom",
+                "--config",
+                str(self.cfg_path),
+                "--out-dir",
+                str(proof_dir),
+            ],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
 
 
 if __name__ == "__main__":

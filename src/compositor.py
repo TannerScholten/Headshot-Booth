@@ -131,6 +131,55 @@ def is_overlay_orientation_compatible(
     return True
 
 
+def inspect_overlay_transparency_and_aspect(
+    im: Image.Image,
+    expected_orientation: str,
+) -> Tuple[bool, bool, bool, Optional[str]]:
+    """Inspect overlay orientation, central photo window transparency, and 3:2 / 2:3 aspect ratio.
+
+    Returns (orient_ok, transparent_ok, aspect_ok, warning_message_or_None).
+    """
+    w, h = int(im.width), int(im.height)
+    orient_ok = is_overlay_orientation_compatible(expected_orientation, w, h)
+
+    expected_ratio = 1.5 if expected_orientation == "landscape" else (2.0 / 3.0)
+    actual_ratio = (w / h) if h > 0 else 0.0
+    aspect_ok = (w > 0 and h > 0) and (abs(actual_ratio - expected_ratio) <= 0.025)
+
+    transparent_ok = False
+    min_alpha = 255
+    if w > 0 and h > 0:
+        x0 = int(w * 0.30)
+        x1 = max(x0 + 1, int(w * 0.70))
+        y0 = int(h * 0.20)
+        y1 = max(y0 + 1, int(h * 0.65))
+        window_rgba = im.convert("RGBA").crop((x0, y0, x1, y1))
+        extrema = window_rgba.getchannel("A").getextrema()
+        min_alpha = int(extrema[0]) if extrema is not None else 255
+        transparent_ok = min_alpha < 255
+
+    reasons: List[str] = []
+    if not orient_ok:
+        expected_dims = "1800x1200" if expected_orientation == "landscape" else "1200x1800"
+        reasons.append(
+            f"orientation mismatch ({w}x{h} px; expected {expected_dims} {expected_orientation})"
+        )
+    elif not aspect_ok:
+        expected_dims = "1800x1200 (3:2)" if expected_orientation == "landscape" else "1200x1800 (2:3)"
+        reasons.append(
+            f"aspect ratio {actual_ratio:.3f} differs from {expected_dims} ({expected_ratio:.3f}) on {w}x{h} px PNG"
+        )
+
+    if not transparent_ok:
+        reasons.append(
+            f"opaque center photo window detected (min alpha={min_alpha} == 255 in central 40%x45% area; "
+            f"re-export PNG from Canva/Figma with 'Transparent background' enabled)"
+        )
+
+    warn = "; ".join(reasons) if reasons else None
+    return (orient_ok, transparent_ok, aspect_ok, warn)
+
+
 def apply_overlay_with_bleed(
     photo_rgb: Image.Image,
     overlay_img: Image.Image,
@@ -206,7 +255,7 @@ def _probe_single_overlay(
     ov_path: Optional[Path],
     expected_orientation: str,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
-    """Inspect overlay file existence, dimensions, and orientation compatibility (mtime-cached)."""
+    """Inspect overlay file existence, dimensions, transparency, and aspect (mtime-cached)."""
     if ov_path is None:
         info = {
             "path": "",
@@ -214,6 +263,8 @@ def _probe_single_overlay(
             "width": None,
             "height": None,
             "orientation_ok": False,
+            "transparent_window_ok": False,
+            "aspect_ok": False,
         }
         return info, f"No {expected_orientation} overlay path configured."
 
@@ -227,6 +278,8 @@ def _probe_single_overlay(
             "width": None,
             "height": None,
             "orientation_ok": False,
+            "transparent_window_ok": False,
+            "aspect_ok": False,
         }
         return (
             info,
@@ -242,7 +295,11 @@ def _probe_single_overlay(
 
     try:
         with Image.open(ov_path) as im:
+            im.load()
             w, h = int(im.width), int(im.height)
+            orient_ok, transparent_ok, aspect_ok, detail_warn = (
+                inspect_overlay_transparency_and_aspect(im, expected_orientation)
+            )
     except Exception as exc:
         info = {
             "path": resolved_str,
@@ -250,28 +307,28 @@ def _probe_single_overlay(
             "width": None,
             "height": None,
             "orientation_ok": False,
+            "transparent_window_ok": False,
+            "aspect_ok": False,
         }
         warn = f"Unreadable {expected_orientation} overlay '{ov_path.name}': {exc}"
         with _STATUS_CACHE_LOCK:
             _OVERLAY_PROBE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(info), warn)
         return info, warn
 
-    orient_ok = is_overlay_orientation_compatible(expected_orientation, w, h)
     info = {
         "path": resolved_str,
         "exists": True,
         "width": w,
         "height": h,
         "orientation_ok": orient_ok,
+        "transparent_window_ok": transparent_ok,
+        "aspect_ok": aspect_ok,
     }
-    warn = None
-    if not orient_ok:
-        expected_dims = "1800x1200" if expected_orientation == "landscape" else "1200x1800"
-        warn = (
-            f"Overlay orientation mismatch: {expected_orientation} overlay '{ov_path.name}' is "
-            f"{w}x{h} px (expected {expected_dims} {expected_orientation}). "
-            f"Compositor will skip it rather than stretching/squashing text."
-        )
+    warn = (
+        f"Invalid {expected_orientation} overlay '{ov_path.name}': {detail_warn}"
+        if detail_warn
+        else None
+    )
 
     with _STATUS_CACHE_LOCK:
         _OVERLAY_PROBE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(info), warn)
@@ -403,20 +460,36 @@ def process_keeper_bytes(
     if ov_path is not None and ov_path.is_file():
         try:
             with Image.open(ov_path) as ov_src:
-                if not is_overlay_orientation_compatible(orientation, ov_src.width, ov_src.height):
+                ov_src.load()
+                orient_ok, transparent_ok, aspect_ok, detail_warn = (
+                    inspect_overlay_transparency_and_aspect(ov_src, orientation)
+                )
+                if not orient_ok:
                     logger.warning(
-                        "Skipping %s overlay '%s' (%dx%d): wrong aspect orientation for %dx%d %s photo "
-                        "(never stretch or squash text/logos across orientations).",
+                        "Skipping %s overlay '%s' (%dx%d): %s",
                         orientation,
                         ov_path,
                         ov_src.width,
                         ov_src.height,
-                        target_w,
-                        target_h,
+                        detail_warn,
+                    )
+                elif not transparent_ok:
+                    logger.warning(
+                        "Skipping %s overlay '%s' (%dx%d) so guests are not covered by an opaque background: %s",
                         orientation,
+                        ov_path,
+                        ov_src.width,
+                        ov_src.height,
+                        detail_warn,
                     )
                 else:
-                    ov_src.load()
+                    if not aspect_ok and detail_warn:
+                        logger.warning(
+                            "Applying %s overlay '%s' with non-standard aspect ratio: %s",
+                            orientation,
+                            ov_path,
+                            detail_warn,
+                        )
                     framed_rgb = apply_overlay_with_bleed(photo_rgb, ov_src, bleed_shrink)
                     overlay_applied = True
         except Exception as exc:

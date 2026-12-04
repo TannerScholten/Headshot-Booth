@@ -444,6 +444,21 @@ button.consumable-card:hover {
 
 .filmstrip-tile img { max-width: 100%; max-height: 100%; object-fit: contain; }
 
+.filmstrip-star {
+    position: absolute;
+    top: 3px;
+    right: 4px;
+    background: rgba(0, 23, 46, 0.9);
+    color: #fbbf24;
+    border: 1px solid rgba(251, 191, 36, 0.7);
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 900;
+    line-height: 1;
+    padding: 1px 4px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
 .filmstrip-badge {
     position: absolute;
     bottom: 2px;

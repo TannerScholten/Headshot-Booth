@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -48,7 +49,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "username": "your_zenfolio_username",
         "password": "your_zenfolio_password",
         "gallery_url": "https://www.zenfolio.com/telis/e/p143105713",
-        "public_gallery_url": "",
+        "public_gallery_url": "https://www.tannereli.com/p143105713",
+        "upload_filename_prefix": "Plaid_Holiday_Party",
         "gallery_id": 143105713,
         "upload_variant": "framed",
     },
@@ -363,6 +365,15 @@ class Config:
     @property
     def zenfolio_public_gallery_url(self) -> str:
         return str(self.zenfolio_config.get("public_gallery_url") or "").strip()
+
+    @property
+    def zenfolio_upload_filename_prefix(self) -> str:
+        raw = str(
+            self.zenfolio_config.get("upload_filename_prefix")
+            or DEFAULT_CONFIG["zenfolio"]["upload_filename_prefix"]
+        ).strip()
+        sanitized = re.sub(r"[^A-Za-z0-9_-]+", "_", raw).strip("_-")
+        return sanitized if sanitized else "Plaid_Holiday_Party"
 
     @property
     def zenfolio_gallery_id(self) -> Optional[int]:

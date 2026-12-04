@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Party Print Booth — {{ event_name }}</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=3.2">
+    <link rel="stylesheet" href="/static/css/style.css?v=3.3">
 </head>
 <body>
     <div class="hud-shell">
@@ -63,8 +63,8 @@
                     <button class="btn btn-md btn-roaming" id="btn-roaming-mode" onclick="openRoamingOverlay()" title="Roaming Standby Screen (Hotkey: R)">
                         🚶 Roaming
                     </button>
-                    <button class="btn btn-md btn-secondary" id="btn-gallery-qr" onclick="openQrModal()" title="Show Guest Gallery QR Code">
-                        📱 QR
+                    <button class="btn btn-md btn-secondary" id="btn-gallery-qr" onclick="openQrModal()" title="Show Guest Gallery QR Code (Hotkey: Q)">
+                        📱 QR (Q)
                     </button>
                     <button class="btn btn-icon-only btn-secondary" id="btn-chime" onclick="toggleChime()" title="Toggle arrival chime">🔔</button>
                     <button class="btn btn-icon-only btn-secondary" id="btn-fullscreen" onclick="toggleFullscreen()" title="Toggle Fullscreen (F11)">⛶</button>
@@ -202,11 +202,11 @@
             <div class="roaming-top">
                 <span class="roaming-badge">✦ PHOTOGRAPHER ROAMING THE PARTY ✦</span>
                 <div class="roaming-top-actions">
-                    <button class="btn btn-sm btn-secondary" id="btn-standby-qr-toggle" onclick="toggleStandbyQr()">Show Gallery QR</button>
+                    <button class="btn btn-sm btn-secondary" id="btn-standby-qr-toggle" onclick="toggleStandbyQr()">Hide Gallery QR</button>
                     <button class="btn btn-md btn-secondary" onclick="closeRoamingOverlay()">✕ Exit Standby (Esc)</button>
                 </div>
             </div>
-            <div class="roaming-main qr-hidden" id="roaming-main">
+            <div class="roaming-main" id="roaming-main">
                 <div class="roaming-copy">
                     <div class="roaming-twinkle-row" aria-hidden="true">
                         <span class="twinkle-mint">✦</span>
@@ -218,19 +218,19 @@
                     </h2>
                     <div class="roaming-date-pill">12 · 04 · 2026</div>
                     <p class="roaming-subtitle" id="roaming-subtitle-text">
-                        Be right back! Our photographer is mingling around the celebration capturing candid moments. Photo booth prints &amp; portraits will resume shortly!
+                        Be right back! Scan the keepsake QR code to view and download tonight's Photo Booth portraits directly on your phone.
                     </p>
                     <div class="roaming-live-box">
                         <div class="roaming-print-eta" id="roaming-print-eta">SELPHY Print Station Ready</div>
                         <div class="roaming-ingest-stat" id="roaming-ingest-stat">Keepers tonight: 0</div>
                     </div>
                 </div>
-                <div class="roaming-qr-panel hidden" id="roaming-qr-panel">
+                <div class="roaming-qr-panel" id="roaming-qr-panel">
                     <div class="qr-frame-lg qr-keepsake-frame">
                         <img id="roaming-qr-img" src="/api/gallery-qr.svg" alt="Guest Gallery QR Code">
                     </div>
                     <div class="roaming-qr-caption">✦ SCAN FOR DIGITAL GALLERY ✦</div>
-                    <div class="roaming-url" id="roaming-gallery-url">https://www.zenfolio.com/telis/p143105713</div>
+                    <div class="roaming-url" id="roaming-gallery-url">https://www.tannereli.com/p143105713</div>
                 </div>
             </div>
         </div>
@@ -248,7 +248,7 @@
                 <div class="qr-frame-md qr-keepsake-frame">
                     <img id="modal-qr-img" src="/api/gallery-qr.svg" alt="Zenfolio Gallery QR">
                 </div>
-                <div class="qr-url-box" id="modal-qr-url">https://www.zenfolio.com/telis/p143105713</div>
+                <div class="qr-url-box" id="modal-qr-url">https://www.tannereli.com/p143105713</div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-md btn-secondary" onclick="closeQrModal()">Close (Esc)</button>
@@ -317,6 +317,6 @@
 
     <div class="toast-container" id="toast-container"></div>
 
-    <script src="/static/js/app.js?v=3.2"></script>
+    <script src="/static/js/app.js?v=3.3"></script>
 </body>
 </html>

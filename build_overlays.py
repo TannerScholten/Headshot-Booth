@@ -1087,8 +1087,8 @@ def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Pa
     is_landscape = width >= height
     trim_x = OVERSPRAY_LONG_PX if is_landscape else OVERSPRAY_SHORT_PX
     trim_y = OVERSPRAY_SHORT_PX if is_landscape else OVERSPRAY_LONG_PX
-    safe_x = 104
-    safe_y = 62
+    safe_x = 96
+    safe_y = 64 if is_landscape else 84
 
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -1115,7 +1115,7 @@ def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Pa
     draw.line([(cx, cy - 35), (cx, cy + 35)], fill=(16, 185, 129, 190), width=3)
 
     orient_label = "LANDSCAPE (6x4 in)" if is_landscape else "PORTRAIT (4x6 in)"
-    panel_w = min(width - 2 * safe_x - 32, 780)
+    panel_w = min(width - 2 * safe_x - 32, 860)
     panel_x = safe_x + 16
     panel_y = safe_y + 16
     draw.rounded_rectangle(
@@ -1131,8 +1131,8 @@ def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Pa
     lines = [
         (f"SELPHY CP1500 TEMPLATE GUIDE - {orient_label} {width}x{height} @ 300 DPI", (255, 255, 255, 255), h_font),
         (f"RED ZONE ({trim_x}px X / {trim_y}px Y): Cropped by borderless overspray (100x148mm RP-108)", (252, 165, 165, 255), b_font),
-        (f"GREEN BOX ({safe_x}px X / {safe_y}px Y): Prepress safe area for all logos & text", (110, 231, 183, 255), b_font),
-        ("Full-bleed footers may extend to canvas bottom (y=H) with bleed_shrink_percent=0.0.", (203, 213, 225, 255), b_font),
+        (f"GREEN BOX ({safe_x}px X / {safe_y}px Y): Safe area for all logos & text", (110, 231, 183, 255), b_font),
+        ("Keep center photo window transparent; export custom overlay as 300 DPI RGBA PNG.", (203, 213, 225, 255), b_font),
     ]
     ly = panel_y + 14
     for txt, col, fnt in lines:
@@ -1141,6 +1141,323 @@ def _build_single_template_guide(width: int, height: int, dest_path: Path) -> Pa
 
     _atomic_save_png(img, dest_path)
     return dest_path
+
+
+def _atomic_write_text(dest_path: Path, text: str) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}.txt"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest_path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _build_starter_svg(width: int, height: int) -> str:
+    """Build Figma & Canva editable SVG starter template with removable guide layer."""
+    is_landscape = width >= height
+    trim_x = OVERSPRAY_LONG_PX if is_landscape else OVERSPRAY_SHORT_PX
+    trim_y = OVERSPRAY_SHORT_PX if is_landscape else OVERSPRAY_LONG_PX
+    safe_x = 96
+    safe_y = 64 if is_landscape else 84
+    footer_y = height - 176
+    orient_title = "HORIZONTAL 6x4 in (1800x1200)" if is_landscape else "VERTICAL 4x6 in (1200x1800)"
+
+    title_size = 50 if is_landscape else 42
+    date_size = 30 if is_landscape else 28
+    title_y = footer_y + 70
+    date_y = footer_y + 106
+    text_right_x = width - 104
+    logo_x = 104
+    logo_y = footer_y + 44
+
+    cx = width // 2
+    cy = round(footer_y * 0.48)
+    card_w = min(width - 2 * safe_x - 80, 760)
+    card_x = cx - card_w // 2
+    card_y = cy - 78
+
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+  <defs>
+    <linearGradient id="plaidFooterGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#02294B" stop-opacity="0.93" />
+      <stop offset="100%" stop-color="#00172E" stop-opacity="0.97" />
+    </linearGradient>
+  </defs>
+
+  <!-- LAYER 1: EDITABLE BRAND FRAME (Customize freely; keep center photo area empty/transparent!) -->
+  <g id="Sample_Brand_Frame_Editable">
+    <!-- 3-sided decorative inner border meeting the grounded footer -->
+    <path d="M 64 {footer_y} L 64 80 Q 64 64 80 64 L {width - 80} 64 Q {width - 64} 64 {width - 64} 80 L {width - 64} {footer_y}"
+          fill="none" stroke="#CCCCFF" stroke-width="3" stroke-opacity="0.88" />
+    <path d="M 78 {footer_y} L 78 90 Q 78 78 90 78 L {width - 90} 78 Q {width - 78} 78 {width - 78} 90 L {width - 78} {footer_y}"
+          fill="none" stroke="#2097D0" stroke-width="2.5" stroke-opacity="0.72" />
+
+    <!-- Grounded full-bleed bottom footer (extends to y={height} so no raw sliver appears) -->
+    <rect x="0" y="{footer_y}" width="{width}" height="176" fill="url(#plaidFooterGrad)" />
+    <line x1="0" y1="{footer_y}" x2="{width}" y2="{footer_y}" stroke="#CCCCFF" stroke-width="3" />
+    <line x1="0" y1="{footer_y + 5}" x2="{width}" y2="{footer_y + 5}" stroke="#10D1B7" stroke-width="2.5" stroke-opacity="0.75" />
+
+    <!-- Replaceable left logo placeholder (swap with white Plaid logo SVG/PNG inside green safe box) -->
+    <g id="Brand_Logo_Area">
+      <rect x="{logo_x}" y="{logo_y}" width="196" height="68" rx="8" fill="none" stroke="#CCCCFF" stroke-width="2" stroke-dasharray="6,5" stroke-opacity="0.65" />
+      <text x="{logo_x + 98}" y="{logo_y + 42}" fill="#FFFFFF" font-family="Georgia, 'Palatino Linotype', serif" font-size="26" font-weight="bold" text-anchor="middle" letter-spacing="3">PLAID</text>
+    </g>
+
+    <!-- Editable event title & date (kept strictly inside safe margins) -->
+    <text x="{text_right_x}" y="{title_y}" fill="#FFFFFF" font-family="'Palatino Linotype', Georgia, serif" font-size="{title_size}" font-weight="bold" text-anchor="end">Plaid Holiday Party</text>
+    <text x="{text_right_x}" y="{date_y}" fill="#10D1B7" font-family="'Palatino Linotype', Georgia, serif" font-size="{date_size}" font-weight="bold" text-anchor="end" letter-spacing="2">12.04.2026</text>
+  </g>
+
+  <!-- LAYER 2: SAFE-ZONE GUIDES (HIDE OR DELETE THIS ENTIRE GROUP BEFORE EXPORTING PNG!) -->
+  <g id="DELETE_BEFORE_EXPORT_SafeZone_Guides">
+    <!-- Red borderless overspray trim zone ({trim_x}px X / {trim_y}px Y) -->
+    <rect x="0" y="0" width="{width}" height="{trim_y}" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="0" y="{height - trim_y}" width="{width}" height="{trim_y}" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="0" y="{trim_y}" width="{trim_x}" height="{height - 2 * trim_y}" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="{width - trim_x}" y="{trim_y}" width="{trim_x}" height="{height - 2 * trim_y}" fill="#DC2626" fill-opacity="0.34" />
+    <rect x="{trim_x}" y="{trim_y}" width="{width - 2 * trim_x}" height="{height - 2 * trim_y}" fill="none" stroke="#EF4444" stroke-width="2.5" />
+
+    <!-- Green commercial safe zone ({safe_x}px X / {safe_y}px Y) -->
+    <rect x="{safe_x}" y="{safe_y}" width="{width - 2 * safe_x}" height="{height - 2 * safe_y}" fill="none" stroke="#10B981" stroke-width="3" stroke-dasharray="14,8" />
+
+    <!-- Center reminder callout -->
+    <rect x="{card_x}" y="{card_y}" width="{card_w}" height="156" rx="12" fill="#0F172A" fill-opacity="0.86" stroke="#10B981" stroke-width="2.5" />
+    <text x="{cx}" y="{card_y + 38}" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="bold" text-anchor="middle">STARTER TEMPLATE - {orient_title}</text>
+    <text x="{cx}" y="{card_y + 70}" fill="#FCA5A5" font-family="Segoe UI, Arial, sans-serif" font-size="16" text-anchor="middle">RED OUTER RIM ({trim_x}px X / {trim_y}px Y) = Trimmed off by Canon SELPHY borderless overspray</text>
+    <text x="{cx}" y="{card_y + 98}" fill="#6EE7B7" font-family="Segoe UI, Arial, sans-serif" font-size="16" text-anchor="middle">GREEN DASHED BOX ({safe_x}px X / {safe_y}px Y) = Keep ALL logos &amp; text inside this box</text>
+    <text x="{cx}" y="{card_y + 130}" fill="#FDE68A" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="bold" text-anchor="middle">KEEP CENTER TRANSPARENT &amp; DELETE THIS GUIDE GROUP BEFORE PNG EXPORT!</text>
+  </g>
+</svg>
+"""
+
+
+def _build_client_overlay_specs_markdown() -> str:
+    return """# Custom Photo Booth Print Overlay Specifications (4x6" Borderless)
+
+## 1. Ready-to-Send Spec Message for Client / Designer
+
+> **Photo Booth Print Frame Specs (Plaid Holiday Party - 12.04.2026)**
+>
+> Because guests take both horizontal group shots and vertical portraits, please provide **two separate transparent PNG files** (so text and logos stay upright and properly proportioned on both orientations):
+>
+> 1. **Horizontal (6" x 4" Landscape)**: **`1800 x 1200 px`** (`300 DPI`, `RGBA` PNG with **Transparent Background**)
+> 2. **Vertical (4" x 6" Portrait)**: **`1200 x 1800 px`** (`300 DPI`, `RGBA` PNG with **Transparent Background**)
+>
+> **Important Bleed & Safe-Zone Rules (Canon SELPHY Dye-Sublimation Printer):**
+> - **Transparent Photo Window**: Leave the central photo area **100% transparent** (no white or solid background layer!).
+> - **Borderless Trim Zone (Red Zone in Guide)**: Dye-sublimation borderless printing trims roughly **`48 px`** off the long edges and **`26 px`** off the short edges. Background bars/footers *should* bleed all the way to the outer canvas edge (`x = 0..W`, `y = H`), **but never place logos or text in the outer rim**.
+> - **Logo & Text Safe Box (Green Dashed Box in Guide)**:
+>   - **Horizontal (`1800 x 1200`)**: Keep all text & logos at least **`96 px`** from left/right edges and **`64 px`** from top/bottom edges.
+>   - **Vertical (`1200 x 1800`)**: Keep all text & logos at least **`96 px`** from left/right edges and **`84 px`** from top/bottom edges (keep the bottom footer compact - under ~180 px tall - so outfits aren't covered).
+> - **Minimum Line Weight**: Keep decorative hairlines/strokes at least **`2.5 - 3 px`** thick at `1800x1200` so fine details print crisply.
+> - **Official Plaid Palette**: `#00172E` (Midnight Ink), `#02294B` (Deep Navy), `#0B7BBC` (Cobalt), `#2097D0` (Cyan), `#10D1B7` (Mint), `#CCCCFF` (Ice Lavender), `#FFFFFF` (White).
+>
+> **Starter Files Included (`template_kit/`):**
+> - `Plaid_Booth_Starter_Horizontal_1800x1200.svg` & `Plaid_Booth_Starter_Vertical_1200x1800.svg` (drag straight into **Figma** or **Canva**!)
+> - `SafeZone_Guide_Horizontal_1800x1200.png` & `SafeZone_Guide_Vertical_1200x1800.png` (drop onto top layer in Photoshop/Illustrator/Canva)
+
+---
+
+## 2. Exporting from Canva or Figma
+
+### Canva Steps
+1. Create two custom-size designs: **`1800 x 1200 px`** and **`1200 x 1800 px`**.
+2. Upload `Plaid_Booth_Starter_Horizontal_1800x1200.svg` / `Vertical_1200x1800.svg` (or overlay `SafeZone_Guide_*.png` on top while designing).
+3. **Delete the red/green guide layer** (`DELETE_BEFORE_EXPORT_SafeZone_Guides`) and ensure no solid page background is blocking the photo window.
+4. Click **Share -> Download**:
+   - **File type**: `PNG`
+   - **Size**: `1x` (`1800 x 1200 px` and `1200 x 1800 px`)
+   - **Check `[x] Transparent background`** (Canva Pro - essential so guests aren't covered by a white rectangle!).
+
+### Figma Steps
+1. Drag `Plaid_Booth_Starter_Horizontal_1800x1200.svg` and `Plaid_Booth_Starter_Vertical_1200x1800.svg` onto your Figma canvas.
+2. Customize typography, colors, or artwork inside `Sample_Brand_Frame_Editable`.
+3. Hide or delete the `DELETE_BEFORE_EXPORT_SafeZone_Guides` group.
+4. Select the root `1800x1200` (and `1200x1800`) Frame, verify **Fill** is unchecked / `Show in exports` is OFF so the photo window stays transparent, and click **Export -> PNG (`1x`)**.
+
+---
+
+## 3. Tanner's 10-Second Drop-In & Pre-Event Check
+
+1. Copy the client's two exported PNGs into `assets/` (replacing the existing files):
+   - Horizontal (`1800x1200`) -> `assets/overlay.png`
+   - Vertical (`1200x1800`) -> `assets/overlay_portrait.png`
+2. Run the non-destructive validator & proof generator:
+   ```bat
+   python build_overlays.py --verify-custom
+   ```
+   *(Never overwrites `assets/overlay*.png`; verifies exact orientation, 3:2 / 2:3 aspect ratio, and central transparent photo window, and renders two test proofs into `client_proofs/Custom_Overlay_Proof_Horizontal_6x4.jpg` and `client_proofs/Custom_Overlay_Proof_Vertical_4x6.jpg`!)*
+3. Open both generated `.jpg` proofs in `client_proofs/` (and run 1 physical CP1500 test print!).
+   - Keep `"bleed_shrink_percent": 0.0` in `config.json` when using full-bleed grounded footers built from the starter kit.
+   - Only raise `"bleed_shrink_percent"` (`1.5` to `2.5`) if a client sends a floating-logo overlay whose text sits closer than `50 px` to the raw canvas edge without a full-bleed bar.
+"""
+
+
+def generate_client_template_kit(kit_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Write Canva/Figma starter SVGs, 300-DPI safe-zone guide PNGs, and CLIENT_OVERLAY_SPECS.md."""
+    resolved_kit = (
+        Path(kit_dir)
+        if kit_dir is not None
+        else (PROJECT_ROOT / "client_proofs" / "template_kit")
+    )
+    if not resolved_kit.is_absolute():
+        resolved_kit = PROJECT_ROOT / resolved_kit
+    resolved_kit.mkdir(parents=True, exist_ok=True)
+
+    svg_h = resolved_kit / "Plaid_Booth_Starter_Horizontal_1800x1200.svg"
+    svg_v = resolved_kit / "Plaid_Booth_Starter_Vertical_1200x1800.svg"
+    png_h = resolved_kit / "SafeZone_Guide_Horizontal_1800x1200.png"
+    png_v = resolved_kit / "SafeZone_Guide_Vertical_1200x1800.png"
+    specs_md = resolved_kit.parent / "CLIENT_OVERLAY_SPECS.md"
+
+    _atomic_write_text(svg_h, _build_starter_svg(1800, 1200))
+    _atomic_write_text(svg_v, _build_starter_svg(1200, 1800))
+    _build_single_template_guide(1800, 1200, png_h)
+    _build_single_template_guide(1200, 1800, png_v)
+    _atomic_write_text(specs_md, _build_client_overlay_specs_markdown())
+
+    return {
+        "kit_dir": str(resolved_kit.resolve()),
+        "horizontal_svg": str(svg_h.resolve()),
+        "vertical_svg": str(svg_v.resolve()),
+        "horizontal_guide_png": str(png_h.resolve()),
+        "vertical_guide_png": str(png_v.resolve()),
+        "specs_markdown": str(specs_md.resolve()),
+    }
+
+
+def _make_synthetic_studio_bokeh_scene(width: int, height: int) -> Image.Image:
+    """Render a realistic studio-bokeh & mixed light/dark attire test photo for proof checks."""
+    im = Image.new("RGB", (width, height), (20, 28, 46))
+    dr = ImageDraw.Draw(im)
+
+    for y in range(height):
+        t = y / max(1, height - 1)
+        r = round(24 + 38 * t)
+        g = round(32 + 28 * t)
+        b = round(54 + 28 * (1.0 - t))
+        dr.line([(0, y), (width - 1, y)], fill=(r, g, b))
+
+    # Warm holiday string-light bokeh circles in upper background
+    for bx, by, rad_frac, col in [
+        (0.16, 0.18, 0.036, (255, 216, 152)),
+        (0.32, 0.13, 0.024, (204, 204, 255)),
+        (0.51, 0.16, 0.030, (255, 232, 184)),
+        (0.70, 0.15, 0.040, (255, 202, 134)),
+        (0.84, 0.23, 0.028, (16, 209, 183)),
+    ]:
+        cx, cy = width * bx, height * by
+        rad = min(width, height) * rad_frac
+        dr.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=col)
+
+    # Left subject in bright cream sweater + right subject in deep navy/periwinkle attire
+    dr.ellipse((width * 0.10, height * 0.44, width * 0.54, height * 1.14), fill=(242, 236, 226))
+    dr.ellipse((width * 0.47, height * 0.46, width * 0.90, height * 1.14), fill=(42, 64, 102))
+    dr.ellipse((width * 0.24, height * 0.22, width * 0.40, height * 0.43), fill=(224, 182, 154))
+    dr.ellipse((width * 0.58, height * 0.24, width * 0.74, height * 0.45), fill=(198, 152, 124))
+    return im
+
+
+def verify_custom_overlays(
+    cfg: Optional[Any] = None,
+    out_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Validate existing assets/overlay*.png without overwriting them and render 6x4 & 4x6 proofs."""
+    from src.compositor import (
+        apply_overlay_with_bleed,
+        clamp_bleed_shrink_percent,
+        get_overlay_status,
+    )
+
+    active_cfg = cfg if cfg is not None else default_config
+    status = get_overlay_status(active_cfg)
+
+    errors: List[str] = list(status.get("warnings") or [])
+    for orient_key in ("landscape", "portrait"):
+        entry = status.get(orient_key) or {}
+        if not entry.get("exists"):
+            msg = f"{orient_key} overlay does not exist at '{entry.get('path')}'"
+            if msg not in errors:
+                errors.append(msg)
+        else:
+            if not entry.get("orientation_ok"):
+                msg = f"{orient_key} overlay failed orientation check ({entry.get('width')}x{entry.get('height')})"
+                if not any("orientation" in e.lower() for e in errors):
+                    errors.append(msg)
+            if not entry.get("transparent_window_ok"):
+                msg = f"{orient_key} overlay has no transparent photo window"
+                if not any("transparent" in e.lower() or "opaque" in e.lower() for e in errors):
+                    errors.append(msg)
+            if not entry.get("aspect_ok"):
+                msg = f"{orient_key} overlay failed 3:2 / 2:3 aspect ratio check ({entry.get('width')}x{entry.get('height')})"
+                if not any("aspect" in e.lower() for e in errors):
+                    errors.append(msg)
+
+    if errors:
+        return {
+            "ok": False,
+            "status": status,
+            "proofs": [],
+            "errors": errors,
+        }
+
+    proof_dir = Path(out_dir) if out_dir is not None else (PROJECT_ROOT / "client_proofs")
+    if not proof_dir.is_absolute():
+        proof_dir = PROJECT_ROOT / proof_dir
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    land_path = Path(status["landscape"]["path"])
+    port_path = Path(status["portrait"]["path"])
+    bleed_l = clamp_bleed_shrink_percent(getattr(active_cfg, "bleed_shrink_percent", 0.0))
+    bleed_p_raw = getattr(active_cfg, "bleed_shrink_percent_portrait", None)
+    bleed_p = clamp_bleed_shrink_percent(bleed_p_raw if bleed_p_raw is not None else bleed_l)
+    dpi = int(getattr(active_cfg, "dpi", 300))
+
+    with Image.open(land_path) as ov_l:
+        ov_l.load()
+        comp_l = apply_overlay_with_bleed(
+            _make_synthetic_studio_bokeh_scene(1800, 1200), ov_l, bleed_l
+        )
+    with Image.open(port_path) as ov_p:
+        ov_p.load()
+        comp_p = apply_overlay_with_bleed(
+            _make_synthetic_studio_bokeh_scene(1200, 1800), ov_p, bleed_p
+        )
+
+    proof_h = proof_dir / "Custom_Overlay_Proof_Horizontal_6x4.jpg"
+    proof_v = proof_dir / "Custom_Overlay_Proof_Vertical_4x6.jpg"
+
+    for dest_jpg, rgb_im in ((proof_h, comp_l), (proof_v, comp_p)):
+        tmp_jpg = dest_jpg.parent / f".{dest_jpg.name}.tmp.{os.getpid()}.jpg"
+        try:
+            rgb_im.convert("RGB").save(
+                tmp_jpg, format="JPEG", quality=95, subsampling=0, dpi=(dpi, dpi), optimize=True
+            )
+            os.replace(tmp_jpg, dest_jpg)
+        except Exception:
+            try:
+                if tmp_jpg.exists():
+                    tmp_jpg.unlink()
+            except OSError:
+                pass
+            raise
+
+    return {
+        "ok": True,
+        "status": status,
+        "proofs": [str(proof_h.resolve()), str(proof_v.resolve())],
+        "errors": [],
+    }
 
 
 def generate_template_guides(output_dir: Optional[str | Path] = None) -> List[Path]:
@@ -1376,11 +1693,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Also generate Photoshop/Canva bleed & safe-zone guide PNGs in assets/.",
     )
+    parser.add_argument(
+        "--client-kit",
+        action="store_true",
+        help="Generate Canva/Figma starter SVGs, safe-zone PNGs, and CLIENT_OVERLAY_SPECS.md in client_proofs/.",
+    )
+    parser.add_argument(
+        "--verify-custom",
+        action="store_true",
+        help="Validate existing assets/overlay*.png without overwriting them and render 6x4 & 4x6 proofs.",
+    )
     parser.add_argument("--config", default=None, help="Path to config.json (defaults to repo config.json).")
     parser.add_argument("--out-dir", default=None, help="Optional output directory override.")
     args = parser.parse_args(argv)
 
     cfg_obj = Config(Path(args.config)) if args.config else default_config
+
+    if args.client_kit:
+        kit_target = (Path(args.out_dir) / "template_kit") if args.out_dir else None
+        kit_res = generate_client_template_kit(kit_dir=kit_target)
+        print("Party Print Booth - Client Template Kit Generated")
+        print(f"  Horizontal SVG  : {_ascii_safe(kit_res['horizontal_svg'])}")
+        print(f"  Vertical SVG    : {_ascii_safe(kit_res['vertical_svg'])}")
+        print(f"  Horizontal PNG  : {_ascii_safe(kit_res['horizontal_guide_png'])}")
+        print(f"  Vertical PNG    : {_ascii_safe(kit_res['vertical_guide_png'])}")
+        print(f"  Client Specs MD : {_ascii_safe(kit_res['specs_markdown'])}")
+
+    if args.verify_custom:
+        ver_res = verify_custom_overlays(cfg=cfg_obj, out_dir=args.out_dir)
+        if not ver_res["ok"]:
+            print("[FAIL] Custom Overlay Verification Failed:")
+            for err in ver_res["errors"]:
+                print(f"  - {_ascii_safe(err)}")
+            return 1
+        print("[PASS] Custom Overlay Verification Succeeded (existing assets/ preserved)")
+        for prf in ver_res["proofs"]:
+            print(f"  Proof Rendered  : {_ascii_safe(prf)}")
+        return 0
+
+    if args.client_kit:
+        return 0
+
     res = generate_overlays(
         title=args.title,
         subtitle=args.subtitle,

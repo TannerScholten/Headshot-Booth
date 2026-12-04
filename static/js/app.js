@@ -7,11 +7,12 @@ let currentKeeperId = null;
 let currentKeeperMode = null; // "pending" | "recent" | null
 let selectedPendingJobId = null;
 let lastSeenMaxPendingId = 0;
+let lastAutoPickedMaxPendingId = 0;
 let pollInFlight = false;
 let consecutivePollErrors = 0;
 let chimeEnabled = localStorage.getItem("ppbChimeEnabled") !== "false";
 let burstUploadOthers = localStorage.getItem("ppbBurstUploadOthers") !== "false";
-let standbyShowQr = localStorage.getItem("ppbStandbyShowQr") === "true";
+let standbyShowQr = localStorage.getItem("ppbStandbyQrEnabled") !== "false";
 let queueFilter = localStorage.getItem("ppbQueueFilter") || "all";
 let sharedAudioCtx = null;
 let labelDirtyForJobId = null;
@@ -132,7 +133,7 @@ function setupKeyboardShortcuts() {
         }
 
         if (isVisible(qrModal)) {
-            if (e.key === "Escape") {
+            if (e.key === "Escape" || e.key === "q" || e.key === "Q") {
                 e.preventDefault();
                 closeQrModal();
             }
@@ -191,6 +192,12 @@ function setupKeyboardShortcuts() {
         if (e.key === "r" || e.key === "R") {
             e.preventDefault();
             openRoamingOverlay();
+            return;
+        }
+
+        if (e.key === "q" || e.key === "Q") {
+            e.preventDefault();
+            openQrModal();
             return;
         }
 
@@ -555,15 +562,20 @@ function renderPendingFilmstrip(pendingJobs) {
         const isSel = job.id === selectedPendingJobId;
         const jobNum = `#${String(job.job_number).padStart(4, "0")}`;
         const ori = job.orientation === "portrait" ? "V" : "H";
+        const rating = Number(job.rating || 0);
+        const starHtml = rating > 0
+            ? `<span class="filmstrip-star" title="Starred in Lightroom (${rating}★)">★</span>`
+            : "";
         const thumbSrc = `/api/jobs/${job.id}/preview?type=framed&v=${encodeURIComponent(job.updated_at || job.id)}`;
         return `
             <button
                 type="button"
                 class="filmstrip-tile ${isSel ? "selected" : ""}"
                 onclick="selectPendingKeeper(${job.id})"
-                title="Select ${jobNum} (${job.orientation}) to print"
+                title="Select ${jobNum} (${job.orientation}${rating > 0 ? `, ${rating}★` : ""}) to print"
             >
                 <img src="${thumbSrc}" alt="${jobNum}">
+                ${starHtml}
                 <span class="filmstrip-badge"><span>${jobNum}</span><span>${ori}</span></span>
             </button>
         `;
@@ -595,9 +607,21 @@ function renderLatestKeeper(state) {
     let mode = null;
 
     if (pendingJobs.length > 0) {
-        const match = pendingJobs.find((j) => j.id === selectedPendingJobId);
-        targetJob = match || pendingJobs[0];
-        selectedPendingJobId = targetJob.id;
+        const selectionMissing = !pendingJobs.some((j) => j.id === selectedPendingJobId);
+        const newArrival = maxPendingId > lastAutoPickedMaxPendingId;
+        if (newArrival || selectionMissing) {
+            lastAutoPickedMaxPendingId = Math.max(lastAutoPickedMaxPendingId, maxPendingId);
+            let best = pendingJobs[0];
+            for (const j of pendingJobs) {
+                if ((j.rating || 0) > (best.rating || 0)) {
+                    best = j;
+                }
+            }
+            targetJob = best;
+            selectedPendingJobId = targetJob.id;
+        } else {
+            targetJob = pendingJobs.find((j) => j.id === selectedPendingJobId) || pendingJobs[0];
+        }
         mode = "pending";
     } else {
         selectedPendingJobId = null;
@@ -759,15 +783,21 @@ function renderQueueList(state) {
         else if (job.print_status === "failed") pBadgeClass = "q-failed";
         else if (job.print_status === "cancelled") pBadgeClass = "q-cancelled";
 
+        const zfPrefix = state.zenfolio_summary?.upload_filename_prefix || "Plaid_Holiday_Party";
+        const hasUploadNum = job.upload_number !== null && job.upload_number !== undefined;
+        const seqStr = hasUploadNum ? String(job.upload_number).padStart(3, "0") : null;
+        const seqTag = seqStr ? `#${seqStr} ` : "";
         const zfStatus = job.zenfolio_status || "skipped";
         const zfLabelMap = {
-            uploaded: "☁ Synced",
-            uploading: "☁ Uploading...",
-            pending: "☁ Queued",
-            failed: "☁ Sync Failed",
+            uploaded: `☁ ${seqTag}Synced`,
+            uploading: `☁ ${seqTag}Uploading...`,
+            pending: `☁ ${seqTag}Queued`,
+            failed: `☁ ${seqTag}Sync Failed`,
             skipped: job.print_status === "pending_copies" ? "Awaiting Confirm" : "Skipped",
         };
         const zfText = zfLabelMap[zfStatus] || zfStatus;
+        const remoteName = seqStr && zfStatus !== "skipped" ? `${zfPrefix}_${seqStr}.jpg` : "";
+        const zfTooltip = [remoteName, job.zenfolio_error || ""].filter(Boolean).join(" — ");
 
         const pct = job.copies_requested > 0
             ? Math.min(100, Math.round((job.copies_printed / job.copies_requested) * 100))
@@ -790,7 +820,7 @@ function renderQueueList(state) {
                     <div class="queue-badges">
                         ${job.job_mode === "roaming" ? `<span class="mode-chip mode-chip-roaming">ROAMING</span>` : ""}
                         <span class="q-badge ${pBadgeClass}">${escapeHtml(formatPrintStatusLabel(job))}</span>
-                        <span class="zf-badge zf-badge-${escapeHtml(zfStatus)}" title="${escapeHtml(job.zenfolio_error || '')}">${escapeHtml(zfText)}</span>
+                        <span class="zf-badge zf-badge-${escapeHtml(zfStatus)}" title="${escapeHtml(zfTooltip)}">${escapeHtml(zfText)}</span>
                     </div>
                     ${showProgress ? `
                         <div class="queue-progress-track">
@@ -809,7 +839,7 @@ function renderQueueList(state) {
 // --- Roaming Overlay, QR Modal & Guest Pose-Picker Lightbox ---
 function renderRoamingAndModals(state) {
     const zf = state.zenfolio_summary || {};
-    const publicUrl = zf.public_gallery_url || zf.gallery_url || "https://www.zenfolio.com/telis/p143105713";
+    const publicUrl = zf.public_gallery_url || zf.gallery_url || "https://www.tannereli.com/p143105713";
     if (roamingGalleryUrl) roamingGalleryUrl.textContent = publicUrl;
     if (modalQrUrl) modalQrUrl.textContent = publicUrl;
     if (roamingEventTitle && state.event_name) {
@@ -842,7 +872,7 @@ function renderRoamingAndModals(state) {
 
 function toggleStandbyQr() {
     standbyShowQr = !standbyShowQr;
-    localStorage.setItem("ppbStandbyShowQr", standbyShowQr ? "true" : "false");
+    localStorage.setItem("ppbStandbyQrEnabled", standbyShowQr ? "true" : "false");
     updateStandbyQrUI();
 }
 
@@ -854,7 +884,7 @@ function updateStandbyQrUI() {
     }
     if (roamingSubtitleText) {
         roamingSubtitleText.textContent = standbyShowQr
-            ? "Capturing joyful candid moments around the celebration! Scan the keepsake QR code to view and download tonight's full digital gallery right on your phone."
+            ? "Be right back! Scan the keepsake QR code to view and download tonight's Photo Booth portraits directly on your phone."
             : "Be right back! Our photographer is mingling around the celebration capturing candid moments. Photo booth prints & portraits will resume shortly!";
     }
     if (standbyShowQr) {

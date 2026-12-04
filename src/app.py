@@ -245,7 +245,7 @@ async def api_gallery_qr_svg():
         config.zenfolio_public_gallery_url,
     )
     if not public_url:
-        public_url = "https://www.zenfolio.com/telis/p143105713"
+        public_url = "https://www.tannereli.com/p143105713"
     svg_text = render_qr_svg(public_url)
     return Response(
         content=svg_text,
@@ -261,6 +261,7 @@ async def api_ingest_keeper(
     file: UploadFile = File(...),
     label: Optional[str] = Form(""),
     export_mode: Optional[str] = Form("hud_review"),
+    rating: Optional[int] = Form(0),
 ):
     raw_bytes = await file.read()
     if not raw_bytes:
@@ -272,6 +273,10 @@ async def api_ingest_keeper(
         mode = "hud_review"
     is_roaming = mode == "roaming_clean"
     auto_digital = mode in ("digital_only", "roaming_clean")
+    try:
+        clean_rating = max(0, min(5, int(rating if rating is not None else 0)))
+    except (TypeError, ValueError):
+        clean_rating = 0
 
     def _process_and_insert() -> Dict[str, Any]:
         job_number = db.allocate_next_job_number()
@@ -292,6 +297,7 @@ async def api_ingest_keeper(
             auto_confirm_digital=auto_digital,
             job_mode="roaming" if is_roaming else "booth",
             upload_variant_override="original" if is_roaming else None,
+            rating=clean_rating,
         )
 
     try:

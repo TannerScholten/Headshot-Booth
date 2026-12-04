@@ -61,7 +61,7 @@ function exportServiceProvider.sectionsForTopOfDialog( f, propertyTable )
             },
             viewFactory:row {
                 viewFactory:static_text {
-                    title = "Exports 95% sRGB JPEGs directly to localhost:8000/api/ingest-keeper for 4x6 Plaid framing and Zenfolio sync.",
+                    title = "Exports 95% sRGB JPEGs directly to 127.0.0.1:8000/api/ingest-keeper for 4x6 Plaid framing and Zenfolio sync.",
                     fill_horizontal = 1,
                     height_in_lines = 2,
                 },
@@ -88,7 +88,7 @@ function exportServiceProvider.processRenderedPhotos( functionContext, exportCon
         title = progressTitle,
     }
 
-    local apiUrl = "http://localhost:8000/api/ingest-keeper"
+    local apiUrl = "http://127.0.0.1:8000/api/ingest-keeper"
     local successCount = 0
     local failures = {}
     local lastJobNumber = nil
@@ -99,10 +99,24 @@ function exportServiceProvider.processRenderedPhotos( functionContext, exportCon
             local filePath = pathOrMessage
             local filename = LrPathUtils.leafName( filePath )
 
+            local rating = 0
+            if rendition.photo then
+                local ok, rawRating = pcall( function()
+                    return rendition.photo:getRawMetadata( "rating" )
+                end )
+                if ok and type( rawRating ) == "number" then
+                    rating = math.max( 0, math.min( 5, math.floor( rawRating ) ) )
+                end
+            end
+
             local mimeChunks = {
                 {
                     name = "export_mode",
                     value = exportMode,
+                },
+                {
+                    name = "rating",
+                    value = tostring( rating ),
                 },
                 {
                     name = "file",
@@ -146,7 +160,7 @@ function exportServiceProvider.processRenderedPhotos( functionContext, exportCon
     elseif successCount > 0 then
         LrDialogs.showBezel( string.format( "Sent %d, %d failed - check Booth HUD", successCount, #failures ), 4 )
     else
-        LrDialogs.showBezel( "Booth server offline? Start run_booth.bat (localhost:8000)", 4 )
+        LrDialogs.showBezel( "Booth server offline? Start run_booth.bat (127.0.0.1:8000)", 4 )
     end
 end
 
