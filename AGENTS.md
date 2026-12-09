@@ -34,6 +34,7 @@ Canon EOS R5 Mark II tethered to **Adobe Lightroom Classic** -> **Canon SELPHY C
 - **`src/zenfolio_client.py`, `src/zenfolio_worker.py`, `test_zenfolio.py`**: Decoupled background Zenfolio API 1.8 uploader targeting `https://www.tannereli.com/plaid26` (`gallery_id: 143105713`, resolving credentials from env/`.env`/`config.json`). Uploads confirmed booth keepers in gapless chronological order (`Plaid_Holiday_Party_001.jpg`, ...), leaving skipped/discarded shots out of the gallery and retrying offline drops with exponential backoff.
 - **`src/app.py`, `src/db.py`, `src/qr_svg.py`, `templates/hud.html`, `static/js/app.js`, `static/css/style.css`**: FastAPI server + SQLite (`BEGIN IMMEDIATE`) + 1s-polled HUD. Shortcuts (disabled while typing in Group Label): `1`–`6` print copies (auto-confirming waiting burst siblings as Digital Only), `0` Digital Only, `A` All Digital, `X`/`Delete` Discard, `ArrowLeft`/`ArrowRight` step filmstrip, `Space` Guest Lightbox, `Q` Guest Gallery QR (`https://www.tannereli.com/plaid26`), `R` Roaming Standby Sign.
 - **Full Event Playbook & Client Specs**: See `LAPTOP_SETUP_GUIDE.md` and `client_proofs/CLIENT_OVERLAY_SPECS.md`.
+- **12.04.2026 Onsite Debrief & Desktop Redesign Priorities**: See `POST_EVENT_DEBRIEF_2026_12_04.md` for live-event telemetry, Windows 11 IPP/SELPHY findings, `96px` client frame notes, and HUD improvement items.
 
 ---
 
