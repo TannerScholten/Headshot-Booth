@@ -24,6 +24,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "output_height": 1200,
         "dpi": 300,
         "jpeg_quality": 95,
+        "photo_fit": "window",
         "bleed_shrink_percent": 0.0,
         "bleed_shrink_percent_portrait": None,
         "overlay_path": "assets/overlay.png",
@@ -62,6 +63,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 VALID_UPLOAD_VARIANTS = ("framed", "original", "both")
+VALID_PHOTO_FITS = ("window", "cover")
 
 _PLACEHOLDER_CREDENTIAL_VALUES = frozenset(
     {
@@ -351,6 +353,14 @@ class Config:
             return max(1, min(100, val))
         except (TypeError, ValueError):
             return int(DEFAULT_CONFIG["compositor"]["jpeg_quality"])
+
+    @property
+    def photo_fit(self) -> str:
+        raw = str(
+            self.compositor_config.get("photo_fit", DEFAULT_CONFIG["compositor"]["photo_fit"])
+            or "window"
+        ).strip().lower()
+        return raw if raw in VALID_PHOTO_FITS else "window"
 
     @property
     def bleed_shrink_percent(self) -> float:

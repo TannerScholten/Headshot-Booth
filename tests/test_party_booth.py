@@ -42,6 +42,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import build_overlays  # noqa: E402
+import frame_batch  # noqa: E402
 import mock_shoot  # noqa: E402
 from src import app as app_module  # noqa: E402
 from src import compositor, db  # noqa: E402
@@ -217,6 +218,7 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
         self.assertEqual(ex["overlay_branding"]["logo_portrait_path"], "assets/print_assets/Logo-2-BW.png")
         self.assertEqual(ex["zenfolio"]["upload_variant"], "framed")
         self.assertEqual(ex["compositor"]["bleed_shrink_percent"], 0.0)
+        self.assertEqual(ex["compositor"]["photo_fit"], "window")
         self.assertEqual(ex["printer"]["tray_capacity"], 18)
         self.assertEqual(ex["printer"]["ribbon_capacity"], 54)
         self.assertEqual(ex["printer"]["seconds_per_print"], 41.0)
@@ -262,10 +264,11 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
                 w, h = expected_size
                 self.assertEqual(im.size, expected_size)
                 self.assertEqual(im.mode, "RGBA")
-                # Center pixel & top-left/top-right outer bleed corners must be alpha == 0
+                # Center photo window must be transparent (alpha == 0)
                 self.assertEqual(im.getpixel((w // 2, h // 2))[3], 0)
-                self.assertEqual(im.getpixel((0, 0))[3], 0)
-                self.assertEqual(im.getpixel((w - 1, 0))[3], 0)
+                # Top corners must be cleanly full-bleed (0 for bottom-bar style OR >=200 for 4-sided frame)
+                self.assertIn(im.getpixel((0, 0))[3] == 0 or im.getpixel((0, 0))[3] >= 200, (True,))
+                self.assertIn(im.getpixel((w - 1, 0))[3] == 0 or im.getpixel((w - 1, 0))[3] >= 200, (True,))
                 # Full-bleed grounded bottom footer must span x=0..w-1 at y=h-1 with alpha >= 200
                 self.assertGreaterEqual(im.getpixel((w // 2, h - 1))[3], 200)
                 self.assertGreaterEqual(im.getpixel((0, h - 1))[3], 200)
@@ -2076,6 +2079,142 @@ class TestSprint41SequentialUploadsRatingsAndClientKit(IsolatedBoothTestCase):
             check=False,
         )
         self.assertNotEqual(proc_bad.returncode, 0)
+
+    def test_window_photo_fit_aperture_detection_and_opaque_border_extension(self) -> None:
+        self.assertEqual(global_config.photo_fit, "window")
+        with Image.open(PROJECT_ROOT / "assets" / "overlay.png") as land_ov:
+            lx0, ly0, lx1, ly1 = compositor.detect_overlay_photo_window(land_ov)
+            self.assertEqual((lx0, ly0, lx1, ly1), (95, 95, 1706, 1105))
+        with Image.open(PROJECT_ROOT / "assets" / "overlay_portrait.png") as port_ov:
+            px0, py0, px1, py1 = compositor.detect_overlay_photo_window(port_ov)
+            self.assertEqual((px0, py0, px1, py1), (95, 95, 1105, 1705))
+
+        # Source photo has bright yellow edge strip on outermost 40px and deep blue interior
+        src = Image.new("RGB", (1800, 1200), (20, 40, 160))
+        d = ImageDraw.Draw(src)
+        d.rectangle((0, 0, 1799, 1199), outline=(250, 220, 20), width=45)
+
+        # Synthetic solid teal 120px 4-sided frame around (120,120)-(1680,1080)
+        frame = Image.new("RGBA", (1800, 1200), (16, 140, 130, 255))
+        ImageDraw.Draw(frame).rectangle((120, 120, 1679, 1079), fill=(0, 0, 0, 0))
+
+        # In cover fit, the 45px yellow photo border is hidden behind the 120px teal frame
+        covered = compositor.composite_photo_and_overlay(
+            src, 1800, 1200, frame, bleed_shrink_percent=0.0, photo_fit="cover"
+        )
+        r_cov, g_cov, b_cov = covered.getpixel((135, 135))
+        self.assertLess(r_cov, 40)
+        self.assertGreater(b_cov, 130)
+
+        # In window fit, the full photo (including yellow outer edge!) fits INSIDE (120..1680)
+        windowed = compositor.composite_photo_and_overlay(
+            src, 1800, 1200, frame, bleed_shrink_percent=0.0, photo_fit="window"
+        )
+        r_win, g_win, b_win = windowed.getpixel((135, 135))
+        self.assertGreater(r_win, 200)
+        self.assertGreater(g_win, 180)
+        self.assertLess(b_win, 60)
+
+        # extend_opaque_border=True with bleed_shrink_percent=1.2 keeps outer edge solid teal
+        shrunk = compositor.composite_photo_and_overlay(
+            src,
+            1800,
+            1200,
+            frame,
+            bleed_shrink_percent=1.2,
+            photo_fit="window",
+            extend_opaque_border=True,
+        )
+        self.assertEqual(shrunk.size, (1800, 1200))
+        r_edge, g_edge, b_edge = shrunk.getpixel((0, 0))
+        self.assertLess(r_edge, 40)
+        self.assertGreater(g_edge, 120)
+        self.assertGreater(b_edge, 110)
+
+    def test_frame_batch_exif_sort_dedupe_print_safe_and_mocked_zenfolio(self) -> None:
+        in_dir = self.tmp_path / "lrc_export"
+        out_dir = self.tmp_path / "batch_out"
+        in_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save portrait shot (raw 2400x1600 with Orientation=6 + earlier EXIF DateTimeOriginal)
+        p1 = Image.new("RGB", (2400, 1600), (180, 70, 50))
+        exif1 = Image.Exif()
+        exif1[0x0112] = 6
+        exif1[0x0132] = "2026:12:04 20:30:00"
+        p1.save(in_dir / "IMG_1048.jpg", format="JPEG", quality=92, exif=exif1.tobytes())
+        # Duplicate older prefixed copy from shoot_folders/originals
+        p1.save(in_dir / "0026_IMG_1048.jpg", format="JPEG", quality=90, exif=exif1.tobytes())
+
+        # Save later landscape shot
+        p2 = Image.new("RGB", (2400, 1600), (40, 110, 180))
+        exif2 = Image.Exif()
+        exif2[0x0132] = "2026:12:04 21:00:05"
+        p2.save(in_dir / "IMG_1063.jpg", format="JPEG", quality=92, exif=exif2.tobytes())
+
+        # 1. Dry-run preview with --replace-zenfolio must NOT write files or mutate Zenfolio
+        fake_client = MagicMock(spec=ZenfolioClient)
+        fake_client.is_configured.return_value = True
+        fake_client.resolve_target_gallery.return_value = MagicMock(
+            gallery_id=143105713,
+            title="Photobooth",
+            page_url="https://www.tannereli.com/plaid26",
+            upload_url="https://up.zenfolio.com/upload.ashx",
+        )
+        fake_client._call.return_value = {"Photos": [{"Id": 9991}, {"Id": 9992}]}
+
+        dry_res = frame_batch.run_batch(
+            input_dir=in_dir,
+            output_dir=out_dir,
+            prefix="Plaid_Holiday_Party",
+            replace_zenfolio=True,
+            dry_run=True,
+            cfg=global_config,
+            client=fake_client,
+        )
+        self.assertEqual(dry_res["count"], 2)
+        self.assertEqual(dry_res["skipped_duplicates"], 1)
+        self.assertEqual(dry_res["rows"][0]["camera_stem"], "IMG_1048")
+        self.assertEqual(dry_res["rows"][0]["orientation"], "portrait")
+        self.assertEqual(dry_res["rows"][1]["camera_stem"], "IMG_1063")
+        self.assertFalse((out_dir / "manifest.csv").exists())
+        fake_client.delete_photo.assert_not_called()
+        fake_client.upload_photo.assert_not_called()
+
+        # 2. Real run with mocked ZenfolioClient writes gallery/, print_safe/, manifest.csv & replaces
+        fake_client.upload_photo.side_effect = [10001, 10002]
+        real_res = frame_batch.run_batch(
+            input_dir=in_dir,
+            output_dir=out_dir,
+            prefix="Plaid_Holiday_Party",
+            replace_zenfolio=True,
+            dry_run=False,
+            cfg=global_config,
+            client=fake_client,
+        )
+        self.assertEqual(real_res["count"], 2)
+        self.assertEqual(real_res["deleted_count"], 2)
+        self.assertEqual(real_res["uploaded_ids"], [10001, 10002])
+
+        g1 = out_dir / "gallery" / "Plaid_Holiday_Party_001.jpg"
+        g2 = out_dir / "gallery" / "Plaid_Holiday_Party_002.jpg"
+        ps1 = out_dir / "print_safe" / "001_IMG_1048.jpg"
+        ps2 = out_dir / "print_safe" / "002_IMG_1063.jpg"
+        self.assertTrue(g1.is_file() and g2.is_file())
+        self.assertTrue(ps1.is_file() and ps2.is_file())
+        self.assertTrue((out_dir / "manifest.csv").is_file())
+
+        with Image.open(g1) as im1:
+            self.assertEqual(im1.size, (1200, 1800))
+            self.assertEqual(im1.info.get("dpi"), (300, 300))
+        with Image.open(g2) as im2:
+            self.assertEqual(im2.size, (1800, 1200))
+            self.assertEqual(im2.info.get("dpi"), (300, 300))
+
+        self.assertEqual([c.args[0] for c in fake_client.delete_photo.call_args_list], [9991, 9992])
+        self.assertEqual(
+            [c.kwargs["filename"] for c in fake_client.upload_photo.call_args_list],
+            ["Plaid_Holiday_Party_001.jpg", "Plaid_Holiday_Party_002.jpg"],
+        )
 
 
 if __name__ == "__main__":

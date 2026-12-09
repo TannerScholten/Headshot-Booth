@@ -12,6 +12,7 @@
     "output_height": 1200,
     "dpi": 300,
     "jpeg_quality": 95,
+    "photo_fit": "window",
     "bleed_shrink_percent": 0.0,
     "bleed_shrink_percent_portrait": null,
     "overlay_path": "assets/overlay.png",

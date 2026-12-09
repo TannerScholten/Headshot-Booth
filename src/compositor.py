@@ -180,10 +180,139 @@ def inspect_overlay_transparency_and_aspect(
     return (orient_ok, transparent_ok, aspect_ok, warn)
 
 
+def _build_overlay_layer(
+    target_w: int,
+    target_h: int,
+    overlay_img: Image.Image,
+    bleed_shrink_percent: float = 0.0,
+    extend_opaque_border: bool = False,
+) -> Image.Image:
+    """Build a (target_w, target_h) RGBA overlay layer with optional bleed inset/extension."""
+    p = clamp_bleed_shrink_percent(bleed_shrink_percent)
+
+    # Always convert to RGBA BEFORE resize so palette-transparency ('P') PNGs decode
+    # properly and Pillow uses premultiplied-alpha LANCZOS without dark text halos.
+    ov_rgba = overlay_img.convert("RGBA")
+
+    if p == 0.0 and ov_rgba.size == (target_w, target_h):
+        return ov_rgba
+
+    scale = 1.0 - 2.0 * (p / 100.0)
+    ow = max(1, round(target_w * scale))
+    oh = max(1, round(target_h * scale))
+    ov_scaled = ov_rgba.resize((ow, oh), Image.Resampling.LANCZOS)
+    overlay_layer = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    offset_x = (target_w - ow) // 2
+    offset_y = (target_h - oh) // 2
+    overlay_layer.paste(ov_scaled, (offset_x, offset_y))
+
+    if extend_opaque_border:
+        right_x = offset_x + ow
+        bottom_y = offset_y + oh
+        rem_right = target_w - right_x
+        rem_bottom = target_h - bottom_y
+
+        # Clamp-replicate 1px outer border strips into the bleed margin so 4-sided
+        # frames stay solid edge-to-edge while their text/logos sit farther inside.
+        if offset_y > 0:
+            top_strip = ov_scaled.crop((0, 0, ow, 1)).resize(
+                (ow, offset_y), Image.Resampling.NEAREST
+            )
+            overlay_layer.paste(top_strip, (offset_x, 0))
+        if rem_bottom > 0:
+            bot_strip = ov_scaled.crop((0, oh - 1, ow, oh)).resize(
+                (ow, rem_bottom), Image.Resampling.NEAREST
+            )
+            overlay_layer.paste(bot_strip, (offset_x, bottom_y))
+        if offset_x > 0:
+            left_strip = ov_scaled.crop((0, 0, 1, oh)).resize(
+                (offset_x, oh), Image.Resampling.NEAREST
+            )
+            overlay_layer.paste(left_strip, (0, offset_y))
+        if rem_right > 0:
+            right_strip = ov_scaled.crop((ow - 1, 0, ow, oh)).resize(
+                (rem_right, oh), Image.Resampling.NEAREST
+            )
+            overlay_layer.paste(right_strip, (right_x, offset_y))
+
+        if offset_x > 0 and offset_y > 0:
+            overlay_layer.paste(ov_scaled.getpixel((0, 0)), (0, 0, offset_x, offset_y))
+        if rem_right > 0 and offset_y > 0:
+            overlay_layer.paste(
+                ov_scaled.getpixel((ow - 1, 0)), (right_x, 0, target_w, offset_y)
+            )
+        if offset_x > 0 and rem_bottom > 0:
+            overlay_layer.paste(
+                ov_scaled.getpixel((0, oh - 1)), (0, bottom_y, offset_x, target_h)
+            )
+        if rem_right > 0 and rem_bottom > 0:
+            overlay_layer.paste(
+                ov_scaled.getpixel((ow - 1, oh - 1)),
+                (right_x, bottom_y, target_w, target_h),
+            )
+
+    return overlay_layer
+
+
+def detect_overlay_photo_window(overlay_layer_rgba: Image.Image) -> Tuple[int, int, int, int]:
+    """Detect the inner transparent photo aperture (x0, y0, x1, y1) inside a border overlay.
+
+    Scans inward along each edge across the central 50% span while mean alpha >= 240.
+    Falls back to the full canvas (0, 0, W, H) if no sane >=40% window exists.
+    """
+    rgba = overlay_layer_rgba.convert("RGBA")
+    w, h = rgba.size
+    if w < 10 or h < 10:
+        return (0, 0, w, h)
+
+    raw = rgba.getchannel("A").tobytes()
+    cx0 = int(w * 0.25)
+    cx1 = max(cx0 + 1, int(w * 0.75))
+    cy0 = int(h * 0.25)
+    cy1 = max(cy0 + 1, int(h * 0.75))
+    span_w = float(cx1 - cx0)
+    span_h = float(cy1 - cy0)
+
+    win_y0 = 0
+    for y in range(0, h // 2):
+        row_start = y * w
+        if sum(raw[row_start + cx0 : row_start + cx1]) / span_w >= 240.0:
+            win_y0 = y + 1
+        else:
+            break
+
+    win_y1 = h
+    for y in range(h - 1, h // 2 - 1, -1):
+        row_start = y * w
+        if sum(raw[row_start + cx0 : row_start + cx1]) / span_w >= 240.0:
+            win_y1 = y
+        else:
+            break
+
+    win_x0 = 0
+    for x in range(0, w // 2):
+        if sum(raw[cy0 * w + x : cy1 * w + x : w]) / span_h >= 240.0:
+            win_x0 = x + 1
+        else:
+            break
+
+    win_x1 = w
+    for x in range(w - 1, w // 2 - 1, -1):
+        if sum(raw[cy0 * w + x : cy1 * w + x : w]) / span_h >= 240.0:
+            win_x1 = x
+        else:
+            break
+
+    if (win_x1 - win_x0) < w * 0.4 or (win_y1 - win_y0) < h * 0.4:
+        return (0, 0, w, h)
+    return (win_x0, win_y0, win_x1, win_y1)
+
+
 def apply_overlay_with_bleed(
     photo_rgb: Image.Image,
     overlay_img: Image.Image,
     bleed_shrink_percent: float = 0.0,
+    extend_opaque_border: bool = False,
 ) -> Image.Image:
     """Alpha-composite an RGBA overlay inset by bleed_shrink_percent per edge.
 
@@ -193,26 +322,65 @@ def apply_overlay_with_bleed(
     stay safely inside the 100x148 mm tear-off card boundary.
     """
     target_w, target_h = photo_rgb.size
-    p = clamp_bleed_shrink_percent(bleed_shrink_percent)
-
-    # Always convert to RGBA BEFORE resize so palette-transparency ('P') PNGs decode
-    # properly and Pillow uses premultiplied-alpha LANCZOS without dark text halos.
-    ov_rgba = overlay_img.convert("RGBA")
-
-    if p == 0.0 and ov_rgba.size == (target_w, target_h):
-        overlay_layer = ov_rgba
-    else:
-        scale = 1.0 - 2.0 * (p / 100.0)
-        ow = max(1, round(target_w * scale))
-        oh = max(1, round(target_h * scale))
-        ov_scaled = ov_rgba.resize((ow, oh), Image.Resampling.LANCZOS)
-        overlay_layer = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
-        offset_x = (target_w - ow) // 2
-        offset_y = (target_h - oh) // 2
-        overlay_layer.paste(ov_scaled, (offset_x, offset_y))
-
+    overlay_layer = _build_overlay_layer(
+        target_w,
+        target_h,
+        overlay_img,
+        bleed_shrink_percent=bleed_shrink_percent,
+        extend_opaque_border=extend_opaque_border,
+    )
     base_rgba = photo_rgb.convert("RGBA")
     return Image.alpha_composite(base_rgba, overlay_layer).convert("RGB")
+
+
+def composite_photo_and_overlay(
+    oriented_rgb: Image.Image,
+    target_w: int,
+    target_h: int,
+    overlay_img: Optional[Image.Image],
+    bleed_shrink_percent: float = 0.0,
+    photo_fit: str = "window",
+    extend_opaque_border: bool = False,
+    tuck_px: int = 4,
+) -> Image.Image:
+    """Crop/scale oriented_rgb to (target_w, target_h) and composite overlay_img.
+
+    When photo_fit == 'window' and overlay_img has an inset border around a
+    transparent aperture, scales oriented_rgb to fit cleanly inside that aperture
+    (+ tuck_px edge overlap under the opaque frame) so borders never cover faces.
+    """
+    base_rgb = center_crop_resize(oriented_rgb, target_w, target_h)
+    if overlay_img is None:
+        return base_rgb
+
+    mode = str(photo_fit or "window").strip().lower()
+    if mode == "cover":
+        return apply_overlay_with_bleed(
+            base_rgb,
+            overlay_img,
+            bleed_shrink_percent=bleed_shrink_percent,
+            extend_opaque_border=extend_opaque_border,
+        )
+
+    overlay_layer = _build_overlay_layer(
+        target_w,
+        target_h,
+        overlay_img,
+        bleed_shrink_percent=bleed_shrink_percent,
+        extend_opaque_border=extend_opaque_border,
+    )
+    win_x0, win_y0, win_x1, win_y1 = detect_overlay_photo_window(overlay_layer)
+    if (win_x0, win_y0, win_x1, win_y1) != (0, 0, target_w, target_h):
+        tuck = max(0, int(tuck_px))
+        bx0 = max(0, win_x0 - tuck) if win_x0 > 0 else 0
+        by0 = max(0, win_y0 - tuck) if win_y0 > 0 else 0
+        bx1 = min(target_w, win_x1 + tuck) if win_x1 < target_w else target_w
+        by1 = min(target_h, win_y1 + tuck) if win_y1 < target_h else target_h
+        if (bx1 - bx0) > 10 and (by1 - by0) > 10:
+            window_rgb = center_crop_resize(oriented_rgb, bx1 - bx0, by1 - by0)
+            base_rgb.paste(window_rgb, (bx0, by0))
+
+    return Image.alpha_composite(base_rgb.convert("RGBA"), overlay_layer).convert("RGB")
 
 
 def _resolve_path(raw_path: Any, fallback_rel: str) -> Path:
@@ -451,11 +619,12 @@ def process_keeper_bytes(
 
     dpi = int(getattr(active_cfg, "dpi", 300))
     jpeg_quality = int(getattr(active_cfg, "jpeg_quality", 95))
-
-    photo_rgb = center_crop_resize(oriented_rgb, target_w, target_h)
+    photo_fit = str(getattr(active_cfg, "photo_fit", "window") or "window").strip().lower()
+    if photo_fit not in ("window", "cover"):
+        photo_fit = "window"
 
     overlay_applied = False
-    framed_rgb = photo_rgb
+    framed_rgb: Optional[Image.Image] = None
     ov_path = _resolve_optional_overlay_path(raw_ov)
     if ov_path is not None and ov_path.is_file():
         try:
@@ -490,7 +659,15 @@ def process_keeper_bytes(
                             ov_path,
                             detail_warn,
                         )
-                    framed_rgb = apply_overlay_with_bleed(photo_rgb, ov_src, bleed_shrink)
+                    framed_rgb = composite_photo_and_overlay(
+                        oriented_rgb,
+                        target_w,
+                        target_h,
+                        ov_src,
+                        bleed_shrink_percent=bleed_shrink,
+                        photo_fit=photo_fit,
+                        extend_opaque_border=(bleed_shrink > 0.0),
+                    )
                     overlay_applied = True
         except Exception as exc:
             logger.warning("Failed to apply %s overlay '%s'; continuing without overlay: %s", orientation, ov_path, exc)
@@ -500,6 +677,9 @@ def process_keeper_bytes(
             orientation,
             ov_path,
         )
+
+    if framed_rgb is None:
+        framed_rgb = center_crop_resize(oriented_rgb, target_w, target_h)
 
     framed_dir = _resolve_path(getattr(active_cfg, "framed_dir", None), "shoot_folders/framed")
     framed_dest = framed_dir / filename
