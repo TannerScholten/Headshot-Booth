@@ -130,8 +130,8 @@ class IsolatedBoothTestCase(unittest.TestCase):
                 "enabled": True,
                 "username": "your_zenfolio_username",
                 "password": "your_zenfolio_password",
-                "gallery_url": "https://www.tannereli.com/plaid26",
-                "public_gallery_url": "https://www.tannereli.com/plaid26",
+                "gallery_url": "https://www.tannerscholten.com/p143105713",
+                "public_gallery_url": "https://www.tannerscholten.com/p143105713",
                 "gallery_id": 143105713,
                 "upload_variant": "framed",
             },
@@ -208,8 +208,8 @@ class TestRepositoryStructureAndAssets(unittest.TestCase):
 
         ex = json.loads((PROJECT_ROOT / "config.example.json").read_text(encoding="utf-8"))
         self.assertEqual(ex["event_name"], "Plaid Holiday Party 12.04.2026")
-        self.assertEqual(ex["zenfolio"]["gallery_url"], "https://www.tannereli.com/plaid26")
-        self.assertEqual(ex["zenfolio"]["public_gallery_url"], "https://www.tannereli.com/plaid26")
+        self.assertEqual(ex["zenfolio"]["gallery_url"], "https://www.tannerscholten.com/p143105713")
+        self.assertEqual(ex["zenfolio"]["public_gallery_url"], "https://www.tannerscholten.com/p143105713")
         self.assertEqual(ex["zenfolio"]["upload_filename_prefix"], "Plaid_Holiday_Party")
         self.assertEqual(ex["zenfolio"]["gallery_id"], 143105713)
         self.assertEqual(ex["overlay_branding"]["title"], "Plaid Holiday Party")
@@ -290,8 +290,8 @@ class TestConfigModule(unittest.TestCase):
             self.assertEqual(cfg.ribbon_capacity, 54)
             self.assertEqual(cfg.bleed_shrink_percent, 0.0)
             self.assertEqual(cfg.zenfolio_gallery_id, 143105713)
-            self.assertEqual(cfg.zenfolio_gallery_url, "https://www.tannereli.com/plaid26")
-            self.assertEqual(cfg.zenfolio_public_gallery_url, "https://www.tannereli.com/plaid26")
+            self.assertEqual(cfg.zenfolio_gallery_url, "https://www.tannerscholten.com/p143105713")
+            self.assertEqual(cfg.zenfolio_public_gallery_url, "https://www.tannerscholten.com/p143105713")
 
     def test_dotenv_credential_priority_bom_and_placeholder_filtering(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ppb_dotenv_") as tmp:
@@ -1731,7 +1731,7 @@ class TestPhase3PlaidRoamingAndHardening(IsolatedBoothTestCase):
             worker.stop(timeout=2.0)
 
     def test_qr_svg_iso18004_roundtrip_decode_and_api_endpoints(self) -> None:
-        target_url = "https://www.tannereli.com/plaid26"
+        target_url = "https://www.tannerscholten.com/p143105713"
         matrix = build_qr_matrix(target_url)
         size = len(matrix)
         version = (size - 17) // 4

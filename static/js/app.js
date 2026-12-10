@@ -839,7 +839,7 @@ function renderQueueList(state) {
 // --- Roaming Overlay, QR Modal & Guest Pose-Picker Lightbox ---
 function renderRoamingAndModals(state) {
     const zf = state.zenfolio_summary || {};
-    const publicUrl = zf.public_gallery_url || zf.gallery_url || "https://www.tannereli.com/plaid26";
+    const publicUrl = zf.public_gallery_url || zf.gallery_url || "https://www.tannerscholten.com/p143105713";
     if (roamingGalleryUrl) roamingGalleryUrl.textContent = publicUrl;
     if (modalQrUrl) modalQrUrl.textContent = publicUrl;
     if (roamingEventTitle && state.event_name) {

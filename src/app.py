@@ -245,7 +245,7 @@ async def api_gallery_qr_svg():
         config.zenfolio_public_gallery_url,
     )
     if not public_url:
-        public_url = "https://www.tannereli.com/plaid26"
+        public_url = "https://www.tannerscholten.com/p143105713"
     svg_text = render_qr_svg(public_url)
     return Response(
         content=svg_text,
