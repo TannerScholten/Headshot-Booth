@@ -73,3 +73,17 @@ This document captures exact telemetry, hardware/Windows 11 findings, overlay ad
 - Keeping live SQLite `data/booth.db` inside `G:\My Drive\...` caused transient `sqlite3.OperationalError: disk I/O error` while Google Drive synced `shoot_folders/` (`Job #8` hit this once during Zenfolio upload bookkeeping, requiring a manual retry).
 - *Fix*: Store the live SQLite database on local SSD (e.g. `%LOCALAPPDATA%\PartyPrintBooth\booth.db`) with periodic background backup snapshots copied to the project folder.
 - **Unit Test Dependencies on Fresh Laptop Venvs**: `requirements.txt` does not currently include `httpx` / `httpx2` required by `starlette.testclient`, so `tests/test_party_booth.py` fails to import `TestClient` on a fresh `setup_laptop.bat` Python 3.14 venv. Add `httpx` (or pin compatible `starlette`/`fastapi` test deps) in `requirements.txt`, and include `-W ignore::DeprecationWarning:fastapi.telemetry._api` when running with `-W error::DeprecationWarning` for `opentelemetry._logs`.
+
+---
+
+## 6. Post-Event Deliverable Wrap-Up & Print Findings (12.09–12.10.2026)
+
+- **Client Deliverables Completed**:
+  - Batch-framed all `50` culled/edited portraits via `frame_batch.py --fit window` (`C:\Users\tscho\Desktop\Plaid Party\Portraits_Framed\`), uploaded `Plaid_Holiday_Party_001.jpg`–`050.jpg` to `https://www.tannerscholten.com/p143105713` (`PhotoSet 143105713`), ordered `4x6` physical prints via Snapfish (with Auto-Enhance turned OFF), and delivered gallery links to client.
+  - Completed repo items from debrief: `photo_fit="window"` + `extend_opaque_border` in `src/compositor.py`, standalone `frame_batch.py`, `httpx>=0.27.0` in `requirements.txt`, and updated default gallery URL `https://www.tannerscholten.com/p143105713`.
+- **SELPHY CP1500 Physical Borderless Crop Measurement (`148 px` / `8.2%` Vertical Loss)**:
+  - Test print of `print_safe/003_Seattle_Holiday_Party_2026-100.jpg` (`1200x1800`, `1.2%` bleed inset) on CP1500 (`Japanese Postcard` `100x148 mm`, `Borderless: On`, `Scaling: None`) trimmed at `y = 67 px` (`5.7 mm`) from top and `y = 1719 px` (`81 px` / `6.9 mm`) from bottom (`148 px` / `8.2%` total vertical loss: `24 px` from `2:3` -> `100:148` aspect ratio + ~`124 px` from CP1500 ~`7%` borderless firmware zoom across tear-off perforations).
+  - *Phase 2 Action*: `compositor.bleed_shrink_percent` (`3.0%` cap) is sufficient for optical `4x6` lab trim (`1.2%` inset leaves `47 px` / `4.0 mm` below `PLAID` icon) but too small for 4-sided frames on SELPHY CP1500, which needs ~`5.2–5.5%` inset or dedicated SELPHY `100x148 mm` pre-padded rasterization in `src/print_worker.py`.
+- **Color Management & Lab Print Note**:
+  - Snapfish enables AI `Enhance` by default, washing out edited night portraits while leaving solid border graphics unchanged; always disable Auto-Enhance in lab upload preferences.
+  - *Phase 2 Action*: Preserve/embed explicit `sRGB IEC61966-2.1` ICC profile bytes inside `_atomic_save_jpeg()` in `src/compositor.py` (currently saves untagged RGB `icc_profile=None`).
